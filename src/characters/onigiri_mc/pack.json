@@ -27,7 +27,8 @@
         "zh-CN": "金箔好运饭团",
         "zh-TW": "金箔好運飯糰",
         "en": "Golden Onigiri",
-        "ja": "金箔おむすび"
+        "ja": "金箔おむすび",
+        "ko": "금박 주먹밥"
       },
       "keywords": "金饭团 开奖 好运 golden onigiri prize"
     },
@@ -39,7 +40,8 @@
         "zh-CN": "祭典应援扇",
         "zh-TW": "祭典應援扇",
         "en": "Matsuri Fan",
-        "ja": "祭りうちわ"
+        "ja": "祭りうちわ",
+        "ko": "축제 응원 부채"
       },
       "keywords": "应援 扇子 祭典 蓄力 matsuri fan cheer"
     },
@@ -51,7 +53,8 @@
         "zh-CN": "补抽汗滴",
         "zh-TW": "補抽汗滴",
         "en": "Redraw Sweat",
-        "ja": "再抽選あせ"
+        "ja": "再抽選あせ",
+        "ko": "재추첨 땀방울"
       },
       "keywords": "汗滴 补抽 缺席 sweat redraw void"
     }
@@ -85,6 +88,13 @@
       "tagline": "華御結 忘年会・新年会 3Dおむすび司会マスコット",
       "featureHint": "ステンシル瞳＆AIUEOリップシンク・シルクハット物理＆小道具3種",
       "keywords": "おむすび おにぎり 司会 百農社 華御結 onigiri mc"
+    },
+    "ko": {
+      "name": "주먹밥 사회자 AI MC",
+      "studioTitle": "백농사 AI MC Studio",
+      "tagline": "하나무스비 연례 만찬 3D 주먹밥 마스코트 호스트",
+      "featureHint": "스텐실 시선 추적 및 AIUEO 립싱크, 중절모 물리 효과와 소품 3종",
+      "keywords": "주먹밥 오니기리 사회자 호스트 onigiri mc"
     }
   }
 }

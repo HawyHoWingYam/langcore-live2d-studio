@@ -184,6 +184,8 @@ export function PetApp() {
   const webcamStartPromiseRef = useRef<Promise<void> | null>(null);
   const audioStartPromiseRef = useRef<Promise<void> | null>(null);
   const publishStatusRef = useRef<() => void>(() => {});
+  const syncRenderLoopRef = useRef<() => void>(() => {});
+  const rigReadyCharacterRef = useRef<string | null>(null);
 
   useEffect(() => {
     document.title = '';
@@ -206,20 +208,13 @@ export function PetApp() {
         cursorTargetRef.current = { x: gx, y: gy };
       } else if (data.type === 'AVATAR_RENDER_PAUSE') {
         renderPausedRef.current = Boolean(data.paused);
-      } else if (data.type === 'AVATAR_AUDIO_UNLOCK') {
-        try {
-          const AudioCtx =
-            window.AudioContext ||
-            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-          if (AudioCtx) {
-            const ctx = new AudioCtx();
-            void ctx
-              .resume()
-              .then(() => ctx.close())
-              .catch(() => {});
-          }
-        } catch {
-          // ignore
+        syncRenderLoopRef.current();
+      } else if (data.type === 'AVATAR_STAGE_PING') {
+        if (rigReadyCharacterRef.current && window.parent !== window) {
+          window.parent.postMessage(
+            { type: 'AVATAR_STAGE_READY', characterId: rigReadyCharacterRef.current },
+            '*'
+          );
         }
       }
     };
@@ -391,6 +386,12 @@ export function PetApp() {
           await rendererRef.current.loadRig(data, pack.render);
           if (!cancelled && Object.keys(partStatesRef.current).length > 0) {
             rendererRef.current.updatePartState(partStatesRef.current);
+          }
+          if (!cancelled) {
+            rigReadyCharacterRef.current = pack.id;
+            if (IS_STAGE_EMBED && window.parent !== window) {
+              window.parent.postMessage({ type: 'AVATAR_STAGE_READY', characterId: pack.id }, '*');
+            }
           }
         }
       } catch {
@@ -761,11 +762,11 @@ export function PetApp() {
     let telemetryAccum = 0;
 
     const frame = (now: number) => {
-      rafId = requestAnimationFrame(frame);
       if (renderPausedRef.current) {
-        lastTime = now;
+        rafId = 0;
         return;
       }
+      rafId = requestAnimationFrame(frame);
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
 
@@ -907,8 +908,25 @@ export function PetApp() {
       rendererRef.current?.render(finalParams, PET_RENDER_OPTIONS);
     };
 
-    rafId = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(rafId);
+    syncRenderLoopRef.current = () => {
+      if (renderPausedRef.current) {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else if (rafId === 0) {
+        lastTime = performance.now();
+        rafId = requestAnimationFrame(frame);
+      }
+    };
+
+    if (!renderPausedRef.current) {
+      rafId = requestAnimationFrame(frame);
+    }
+    return () => {
+      syncRenderLoopRef.current = () => {};
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+    };
   }, []);
 
   // Pointer drag, Ctrl+Left-Click passthrough toggle, right-click menu & wheel zoom
