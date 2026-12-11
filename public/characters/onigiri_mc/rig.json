@@ -1,0 +1,722 @@
+{
+  "schema": 2,
+  "modelName": "hyakunousha-onigiri-mc-3d",
+  "version": "1.1.0",
+  "canvasWidth": 864,
+  "canvasHeight": 1152,
+  "headPivot": [
+    419.0,
+    554.0
+  ],
+  "neckPivot": [
+    419.0,
+    582.0
+  ],
+  "eyeLCenter": [
+    477.0,
+    450.0
+  ],
+  "eyeRCenter": [
+    361.0,
+    450.0
+  ],
+  "mouthCenter": [
+    419.0,
+    498.0
+  ],
+  "bust": false,
+  "parts": [
+    {
+      "id": "shoe_R",
+      "name": "Right Dress Shoe",
+      "nameZh": "右黑皮鞋",
+      "group": "body",
+      "zIndex": 0,
+      "pivot": [
+        343.0,
+        775.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/shoe_R.png",
+      "bounds": {
+        "x": 289,
+        "y": 760,
+        "w": 109,
+        "h": 86
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "shoe_L",
+      "name": "Left Dress Shoe",
+      "nameZh": "左黑皮鞋",
+      "group": "body",
+      "zIndex": 1,
+      "pivot": [
+        495.0,
+        775.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/shoe_L.png",
+      "bounds": {
+        "x": 440,
+        "y": 760,
+        "w": 110,
+        "h": 85
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "arm_L",
+      "name": "Left Waving Gloved Arm",
+      "nameZh": "左手揮手白手套",
+      "group": "body",
+      "zIndex": 2,
+      "pivot": [
+        622.0,
+        614.0
+      ],
+      "meshCols": 8,
+      "meshRows": 10,
+      "src": "./characters/onigiri_mc/parts/arm_L.png",
+      "bounds": {
+        "x": 595,
+        "y": 501,
+        "w": 233,
+        "h": 160
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "face_base",
+      "name": "3D Rice-Ball & Nori Tuxedo Body",
+      "nameZh": "立體飯糰與海苔禮服主體",
+      "group": "head",
+      "zIndex": 3,
+      "pivot": [
+        419.0,
+        566.0
+      ],
+      "meshCols": 14,
+      "meshRows": 18,
+      "src": "./characters/onigiri_mc/parts/face_base.png",
+      "bounds": {
+        "x": 190,
+        "y": 297,
+        "w": 459,
+        "h": 489
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "collar_bowtie",
+      "name": "Gold Bow Tie",
+      "nameZh": "金色領結",
+      "group": "body",
+      "zIndex": 4,
+      "pivot": [
+        419.0,
+        616.0
+      ],
+      "meshCols": 6,
+      "meshRows": 6,
+      "src": "./characters/onigiri_mc/parts/collar_bowtie.png",
+      "bounds": {
+        "x": 350,
+        "y": 580,
+        "w": 139,
+        "h": 73
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "arm_R",
+      "name": "Right Microphone Arm",
+      "nameZh": "右手持麥克風",
+      "group": "body",
+      "zIndex": 5,
+      "pivot": [
+        251.0,
+        661.0
+      ],
+      "meshCols": 8,
+      "meshRows": 10,
+      "src": "./characters/onigiri_mc/parts/arm_R.png",
+      "bounds": {
+        "x": 88,
+        "y": 485,
+        "w": 200,
+        "h": 241
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "blush_R",
+      "name": "Right Cheek Blush",
+      "nameZh": "右臉紅暈",
+      "group": "face",
+      "zIndex": 6,
+      "pivot": [
+        313.0,
+        486.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/blush_R.png",
+      "bounds": {
+        "x": 273,
+        "y": 462,
+        "w": 81,
+        "h": 49
+      },
+      "visible": true,
+      "opacity": 0.82
+    },
+    {
+      "id": "blush_L",
+      "name": "Left Cheek Blush",
+      "nameZh": "左臉紅暈",
+      "group": "face",
+      "zIndex": 7,
+      "pivot": [
+        525.0,
+        486.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/blush_L.png",
+      "bounds": {
+        "x": 485,
+        "y": 462,
+        "w": 81,
+        "h": 49
+      },
+      "visible": true,
+      "opacity": 0.82
+    },
+    {
+      "id": "eye_R_sclera",
+      "name": "Right Eye Sclera",
+      "nameZh": "右眼底框",
+      "group": "face",
+      "zIndex": 9,
+      "pivot": [
+        361.0,
+        450.0
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/eye_R_sclera.png",
+      "bounds": {
+        "x": 325,
+        "y": 411,
+        "w": 72,
+        "h": 78
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "eye_L_sclera",
+      "name": "Left Eye Sclera",
+      "nameZh": "左眼底框",
+      "group": "face",
+      "zIndex": 10,
+      "pivot": [
+        477.0,
+        450.0
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/eye_L_sclera.png",
+      "bounds": {
+        "x": 441,
+        "y": 411,
+        "w": 72,
+        "h": 78
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "eye_R_iris",
+      "name": "Right Glossy Iris",
+      "nameZh": "右眼瞳",
+      "group": "face",
+      "zIndex": 11,
+      "pivot": [
+        361.0,
+        450.0
+      ],
+      "meshCols": 6,
+      "meshRows": 6,
+      "src": "./characters/onigiri_mc/parts/eye_R_iris.png",
+      "bounds": {
+        "x": 328,
+        "y": 416,
+        "w": 67,
+        "h": 73
+      },
+      "visible": true,
+      "opacity": 1.0,
+      "clipBy": "eye_R_sclera"
+    },
+    {
+      "id": "eye_L_iris",
+      "name": "Left Glossy Iris",
+      "nameZh": "左眼瞳",
+      "group": "face",
+      "zIndex": 12,
+      "pivot": [
+        477.0,
+        450.0
+      ],
+      "meshCols": 6,
+      "meshRows": 6,
+      "src": "./characters/onigiri_mc/parts/eye_L_iris.png",
+      "bounds": {
+        "x": 444,
+        "y": 416,
+        "w": 67,
+        "h": 73
+      },
+      "visible": true,
+      "opacity": 1.0,
+      "clipBy": "eye_L_sclera"
+    },
+    {
+      "id": "eye_R_highlight_main",
+      "name": "Right Main Catchlight",
+      "nameZh": "右眼主高光",
+      "group": "face",
+      "zIndex": 13,
+      "pivot": [
+        353.0,
+        439.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/eye_R_highlight_main.png",
+      "bounds": {
+        "x": 341,
+        "y": 427,
+        "w": 25,
+        "h": 25
+      },
+      "visible": true,
+      "opacity": 1.0,
+      "clipBy": "eye_R_sclera"
+    },
+    {
+      "id": "eye_L_highlight_main",
+      "name": "Left Main Catchlight",
+      "nameZh": "左眼主高光",
+      "group": "face",
+      "zIndex": 14,
+      "pivot": [
+        469.0,
+        439.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/eye_L_highlight_main.png",
+      "bounds": {
+        "x": 457,
+        "y": 427,
+        "w": 25,
+        "h": 25
+      },
+      "visible": true,
+      "opacity": 1.0,
+      "clipBy": "eye_L_sclera"
+    },
+    {
+      "id": "eye_R_highlight_sub",
+      "name": "Right Sub Catchlight",
+      "nameZh": "右眼副高光",
+      "group": "face",
+      "zIndex": 15,
+      "pivot": [
+        374.0,
+        465.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/eye_R_highlight_sub.png",
+      "bounds": {
+        "x": 366,
+        "y": 457,
+        "w": 16,
+        "h": 16
+      },
+      "visible": true,
+      "opacity": 1.0,
+      "clipBy": "eye_R_sclera"
+    },
+    {
+      "id": "eye_L_highlight_sub",
+      "name": "Left Sub Catchlight",
+      "nameZh": "左眼副高光",
+      "group": "face",
+      "zIndex": 16,
+      "pivot": [
+        490.0,
+        465.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/eye_L_highlight_sub.png",
+      "bounds": {
+        "x": 482,
+        "y": 457,
+        "w": 16,
+        "h": 16
+      },
+      "visible": true,
+      "opacity": 1.0,
+      "clipBy": "eye_L_sclera"
+    },
+    {
+      "id": "eye_R_starry",
+      "name": "Right Starry Sparkle",
+      "nameZh": "右眼星芒",
+      "group": "face",
+      "zIndex": 17,
+      "pivot": [
+        361.0,
+        450.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/eye_R_starry.png",
+      "bounds": {
+        "x": 341,
+        "y": 430,
+        "w": 40,
+        "h": 40
+      },
+      "visible": true,
+      "opacity": 0.0,
+      "clipBy": "eye_R_sclera"
+    },
+    {
+      "id": "eye_L_starry",
+      "name": "Left Starry Sparkle",
+      "nameZh": "左眼星芒",
+      "group": "face",
+      "zIndex": 18,
+      "pivot": [
+        477.0,
+        450.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/eye_L_starry.png",
+      "bounds": {
+        "x": 457,
+        "y": 430,
+        "w": 40,
+        "h": 40
+      },
+      "visible": true,
+      "opacity": 0.0,
+      "clipBy": "eye_L_sclera"
+    },
+    {
+      "id": "eye_R_closed",
+      "name": "Right Happy Closed Eye",
+      "nameZh": "右閉眼笑線",
+      "group": "face",
+      "zIndex": 19,
+      "pivot": [
+        361.0,
+        450.0
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/eye_R_closed.png",
+      "bounds": {
+        "x": 323,
+        "y": 429,
+        "w": 76,
+        "h": 43
+      },
+      "visible": true,
+      "opacity": 0.0
+    },
+    {
+      "id": "eye_L_closed",
+      "name": "Left Happy Closed Eye",
+      "nameZh": "左閉眼笑線",
+      "group": "face",
+      "zIndex": 20,
+      "pivot": [
+        477.0,
+        450.0
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/eye_L_closed.png",
+      "bounds": {
+        "x": 439,
+        "y": 429,
+        "w": 76,
+        "h": 43
+      },
+      "visible": true,
+      "opacity": 0.0
+    },
+    {
+      "id": "mouth_cavity",
+      "name": "Mouth Cavity",
+      "nameZh": "口腔內壁",
+      "group": "face",
+      "zIndex": 21,
+      "pivot": [
+        419.0,
+        498.0
+      ],
+      "meshCols": 8,
+      "meshRows": 6,
+      "src": "./characters/onigiri_mc/parts/mouth_cavity.png",
+      "bounds": {
+        "x": 378,
+        "y": 468,
+        "w": 82,
+        "h": 68
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "mouth_tongue",
+      "name": "Mouth Tongue",
+      "nameZh": "粉紅小舌頭",
+      "group": "face",
+      "zIndex": 22,
+      "pivot": [
+        419.0,
+        511.0
+      ],
+      "meshCols": 6,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/mouth_tongue.png",
+      "bounds": {
+        "x": 384,
+        "y": 494,
+        "w": 70,
+        "h": 48
+      },
+      "visible": true,
+      "opacity": 1.0,
+      "clipBy": "mouth_cavity"
+    },
+    {
+      "id": "mouth_teeth",
+      "name": "Upper Teeth",
+      "nameZh": "上排牙齒",
+      "group": "face",
+      "zIndex": 23,
+      "pivot": [
+        419.0,
+        485.0
+      ],
+      "meshCols": 6,
+      "meshRows": 2,
+      "src": "./characters/onigiri_mc/parts/mouth_teeth.png",
+      "bounds": {
+        "x": 391,
+        "y": 473,
+        "w": 56,
+        "h": 20
+      },
+      "visible": true,
+      "opacity": 1.0,
+      "clipBy": "mouth_cavity"
+    },
+    {
+      "id": "mouth_pout",
+      "name": "O-Vowel / Surprised Mouth",
+      "nameZh": "圓唇嘟嘴",
+      "group": "face",
+      "zIndex": 24,
+      "pivot": [
+        419.0,
+        498.0
+      ],
+      "meshCols": 8,
+      "meshRows": 6,
+      "src": "./characters/onigiri_mc/parts/mouth_pout.png",
+      "bounds": {
+        "x": 398,
+        "y": 476,
+        "w": 43,
+        "h": 51
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "mouth_closed",
+      "name": "Closed Happy Smile",
+      "nameZh": "閉嘴微笑線",
+      "group": "face",
+      "zIndex": 25,
+      "pivot": [
+        419.0,
+        498.0
+      ],
+      "meshCols": 8,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/mouth_closed.png",
+      "bounds": {
+        "x": 388,
+        "y": 483,
+        "w": 62,
+        "h": 31
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "brow_R",
+      "name": "Right Eyebrow",
+      "nameZh": "右眉",
+      "group": "face",
+      "zIndex": 26,
+      "pivot": [
+        361.0,
+        406.0
+      ],
+      "meshCols": 8,
+      "meshRows": 2,
+      "src": "./characters/onigiri_mc/parts/brow_R.png",
+      "bounds": {
+        "x": 335,
+        "y": 391,
+        "w": 52,
+        "h": 28
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "brow_L",
+      "name": "Left Eyebrow",
+      "nameZh": "左眉",
+      "group": "face",
+      "zIndex": 27,
+      "pivot": [
+        477.0,
+        406.0
+      ],
+      "meshCols": 8,
+      "meshRows": 2,
+      "src": "./characters/onigiri_mc/parts/brow_L.png",
+      "bounds": {
+        "x": 451,
+        "y": 391,
+        "w": 52,
+        "h": 28
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "headdress_top_hat",
+      "name": "Onigiri Badge Top Hat",
+      "nameZh": "飯糰徽章黑金禮帽",
+      "group": "accessory",
+      "zIndex": 28,
+      "pivot": [
+        455.0,
+        314.0
+      ],
+      "meshCols": 8,
+      "meshRows": 8,
+      "src": "./characters/onigiri_mc/parts/headdress_top_hat.png",
+      "bounds": {
+        "x": 347,
+        "y": 220,
+        "w": 241,
+        "h": 144
+      },
+      "visible": true,
+      "opacity": 1.0
+    },
+    {
+      "id": "prop_golden_onigiri",
+      "name": "Golden Foil Onigiri",
+      "nameZh": "金箔好運飯糰",
+      "group": "accessory",
+      "zIndex": 29,
+      "pivot": [
+        688.0,
+        542.0
+      ],
+      "meshCols": 6,
+      "meshRows": 6,
+      "src": "./characters/onigiri_mc/parts/prop_golden_onigiri.png",
+      "bounds": {
+        "x": 635,
+        "y": 471,
+        "w": 143,
+        "h": 132
+      },
+      "visible": false,
+      "opacity": 1.0
+    },
+    {
+      "id": "prop_matsuri_fan",
+      "name": "Matsuri Cheer Fan",
+      "nameZh": "祭典應援扇",
+      "group": "accessory",
+      "zIndex": 30,
+      "pivot": [
+        686.0,
+        532.0
+      ],
+      "meshCols": 6,
+      "meshRows": 6,
+      "src": "./characters/onigiri_mc/parts/prop_matsuri_fan.png",
+      "bounds": {
+        "x": 633,
+        "y": 429,
+        "w": 130,
+        "h": 166
+      },
+      "visible": false,
+      "opacity": 1.0
+    },
+    {
+      "id": "prop_void_sweat",
+      "name": "Redraw Sweat Drop",
+      "nameZh": "補抽汗滴",
+      "group": "accessory",
+      "zIndex": 31,
+      "pivot": [
+        569.0,
+        362.0
+      ],
+      "meshCols": 4,
+      "meshRows": 4,
+      "src": "./characters/onigiri_mc/parts/prop_void_sweat.png",
+      "bounds": {
+        "x": 544,
+        "y": 335,
+        "w": 82,
+        "h": 106
+      },
+      "visible": false,
+      "opacity": 1.0
+    }
+  ]
+}

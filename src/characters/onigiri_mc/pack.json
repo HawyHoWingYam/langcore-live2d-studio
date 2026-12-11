@@ -1,0 +1,90 @@
+{
+  "schema": 1,
+  "id": "onigiri_mc",
+  "order": 0,
+  "accent": "#C99848",
+  "assetBase": "./characters/onigiri_mc",
+  "rig": "rig.json",
+  "avatar": {
+    "candidates": [
+      "avatar.png",
+      "parts/face_base.png"
+    ],
+    "badgeStyle": "portrait"
+  },
+  "render": {
+    "bangsShadow": {
+      "alpha": 0.0,
+      "offsetY": 0.0
+    }
+  },
+  "props": [
+    {
+      "id": "prop_golden_onigiri",
+      "icon": "🍙",
+      "attach": "hand_L",
+      "label": {
+        "zh-CN": "金箔好运饭团",
+        "zh-TW": "金箔好運飯糰",
+        "en": "Golden Onigiri",
+        "ja": "金箔おむすび"
+      },
+      "keywords": "金饭团 开奖 好运 golden onigiri prize"
+    },
+    {
+      "id": "prop_matsuri_fan",
+      "icon": "🪭",
+      "attach": "hand_L",
+      "label": {
+        "zh-CN": "祭典应援扇",
+        "zh-TW": "祭典應援扇",
+        "en": "Matsuri Fan",
+        "ja": "祭りうちわ"
+      },
+      "keywords": "应援 扇子 祭典 蓄力 matsuri fan cheer"
+    },
+    {
+      "id": "prop_void_sweat",
+      "icon": "💧",
+      "attach": "head_float",
+      "label": {
+        "zh-CN": "补抽汗滴",
+        "zh-TW": "補抽汗滴",
+        "en": "Redraw Sweat",
+        "ja": "再抽選あせ"
+      },
+      "keywords": "汗滴 补抽 缺席 sweat redraw void"
+    }
+  ],
+  "license": "Proprietary - Hyakunousha Annual Dinner Original Asset",
+  "i18n": {
+    "zh-CN": {
+      "name": "饭团司仪 AI MC",
+      "studioTitle": "百农社 AI MC Studio",
+      "tagline": "华御结年会 3D 饭团吉祥物主持 · 32 层零颈部撕裂绑定",
+      "featureHint": "硬件遮罩眼神与 AIUEO 口型、黑金礼帽弹跳与三件年会道具",
+      "keywords": "饭团 华御结 百农社 司仪 onigiri mc host"
+    },
+    "zh-TW": {
+      "name": "飯糰司儀 AI MC",
+      "studioTitle": "百農社 AI MC Studio",
+      "tagline": "華御結年會 3D 飯糰吉祥物主持 · 32 層零頸部撕裂綁定",
+      "featureHint": "硬體遮罩眼神與 AIUEO 口型、黑金禮帽彈跳與三件年會道具",
+      "keywords": "飯糰 華御結 百農社 司儀 onigiri mc host"
+    },
+    "en": {
+      "name": "Onigiri AI MC",
+      "studioTitle": "Hyakunousha AI MC Studio",
+      "tagline": "3D Rice-Ball Gala Host Mascot · 32-Part Rig",
+      "featureHint": "Stencil eyes & AIUEO lip-sync, bouncy bowler hat & 3 gala props",
+      "keywords": "onigiri riceball mc host hyakunousha hana-musubi"
+    },
+    "ja": {
+      "name": "おむすび司会 AI MC",
+      "studioTitle": "百農社 AI MC Studio",
+      "tagline": "華御結 忘年会・新年会 3Dおむすび司会マスコット",
+      "featureHint": "ステンシル瞳＆AIUEOリップシンク・シルクハット物理＆小道具3種",
+      "keywords": "おむすび おにぎり 司会 百農社 華御結 onigiri mc"
+    }
+  }
+}

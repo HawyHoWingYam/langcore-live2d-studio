@@ -90,6 +90,10 @@ function getInitialCharacterId(): string {
   return matched?.id ?? DEFAULT_CHARACTER_ID;
 }
 
+const IS_STAGE_EMBED =
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).get('stage') === '1';
+
 function charactersEqual(a: PetCharacterOption[], b: PetCharacterOption[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -154,6 +158,7 @@ export function PetApp() {
   const remoteFrameRef = useRef<PetLiveFrame | null>(null);
   const cursorTargetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const cursorSmoothRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const renderPausedRef = useRef<boolean>(false);
 
   const webcamActiveRef = useRef(false);
   webcamActiveRef.current = webcamActive;
@@ -182,6 +187,44 @@ export function PetApp() {
 
   useEffect(() => {
     document.title = '';
+  }, []);
+
+  useEffect(() => {
+    if (!IS_STAGE_EMBED) return;
+    const onStageMessage = (event: MessageEvent) => {
+      const data = event.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'AVATAR_GAZE') {
+        const gx =
+          typeof data.x === 'number' && Number.isFinite(data.x)
+            ? Math.max(-1, Math.min(1, data.x))
+            : 0;
+        const gy =
+          typeof data.y === 'number' && Number.isFinite(data.y)
+            ? Math.max(-1, Math.min(1, data.y))
+            : 0;
+        cursorTargetRef.current = { x: gx, y: gy };
+      } else if (data.type === 'AVATAR_RENDER_PAUSE') {
+        renderPausedRef.current = Boolean(data.paused);
+      } else if (data.type === 'AVATAR_AUDIO_UNLOCK') {
+        try {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+          if (AudioCtx) {
+            const ctx = new AudioCtx();
+            void ctx
+              .resume()
+              .then(() => ctx.close())
+              .catch(() => {});
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
+    window.addEventListener('message', onStageMessage);
+    return () => window.removeEventListener('message', onStageMessage);
   }, []);
 
   const showPetToast = useCallback((msg: string) => {
@@ -719,6 +762,10 @@ export function PetApp() {
 
     const frame = (now: number) => {
       rafId = requestAnimationFrame(frame);
+      if (renderPausedRef.current) {
+        lastTime = now;
+        return;
+      }
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
 
@@ -963,8 +1010,8 @@ export function PetApp() {
     }
   };
 
-  const showResizeGrip = hovered && !clickThroughLocked && !loading;
-  const badgeText = ctrlUnlockReady ? 'Ctrl + 左键 解锁穿透' : petToast;
+  const showResizeGrip = !IS_STAGE_EMBED && hovered && !clickThroughLocked && !loading;
+  const badgeText = IS_STAGE_EMBED ? null : ctrlUnlockReady ? 'Ctrl + 左键 解锁穿透' : petToast;
 
   return (
     <div
