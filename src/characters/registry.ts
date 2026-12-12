@@ -64,7 +64,19 @@ function parsePropSpec(raw: unknown, field: string): CharacterPropSpec {
     }
   }
   const keywords = typeof raw.keywords === 'string' ? raw.keywords : id;
-  return { id, icon, attach: attachRaw, label, keywords };
+  const spec: CharacterPropSpec = {
+    id,
+    icon,
+    attach: attachRaw,
+    label,
+    keywords,
+    ...(typeof raw.autoArmL === 'string' && raw.autoArmL.trim().length > 0 ? { autoArmL: raw.autoArmL.trim() } : {}),
+    ...(typeof raw.autoArmR === 'string' && raw.autoArmR.trim().length > 0 ? { autoArmR: raw.autoArmR.trim() } : {}),
+    ...(Array.isArray(raw.hidesParts)
+      ? { hidesParts: raw.hidesParts.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) }
+      : {}),
+  };
+  return spec;
 }
 
 function parseCharacterPack(raw: unknown, sourcePath: string): CharacterPack {

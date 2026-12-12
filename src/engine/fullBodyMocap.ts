@@ -1,0 +1,817 @@
+import type {
+  FaceLandmarker,
+  GestureRecognizer,
+  PoseLandmarker,
+} from '@mediapipe/tasks-vision';
+import type {
+  FaceTrackingConfig,
+  ParamId,
+  ParamValues,
+  TrackingTelemetry,
+} from '../types/live2d';
+import { OneEuroFilter } from './bezierWarp';
+import { computeEyeAndGazeParams } from './petFaceCompensation';
+import {
+  GestureStateMachine,
+  type FaceCueObservation,
+  type GestureDecision,
+  type HandObservation,
+  type PoseObservation,
+  type Vec3Landmark,
+} from './gestureStateMachine';
+
+const WASM_LOCAL = './mediapipe/wasm';
+const FACE_MODEL_LOCAL = './mediapipe/face_landmarker.task';
+const GESTURE_MODEL_LOCAL = './mediapipe/gesture_recognizer.task';
+const POSE_MODEL_LOCAL = './mediapipe/pose_landmarker_lite.task';
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function matrixToEulerDeg(m: Float32Array | number[]): { yaw: number; pitch: number; roll: number } {
+  const r00 = m[0];
+  const r10 = m[4];
+  const r11 = m[5];
+  const r12 = m[6];
+  const r20 = m[8];
+  const r21 = m[9];
+  const r22 = m[10];
+
+  const sy = Math.sqrt(r00 * r00 + r10 * r10);
+  const singular = sy < 1e-6;
+  let pitch: number;
+  let yaw: number;
+  let roll: number;
+
+  if (!singular) {
+    pitch = Math.atan2(r21, r22);
+    yaw = Math.atan2(-r20, sy);
+    roll = Math.atan2(r10, r00);
+  } else {
+    pitch = Math.atan2(-r12, r11);
+    yaw = Math.atan2(-r20, sy);
+    roll = 0;
+  }
+
+  const rad2deg = 180 / Math.PI;
+  return { yaw: yaw * rad2deg, pitch: pitch * rad2deg, roll: roll * rad2deg };
+}
+
+export interface FullBodyStepResult {
+  params: Partial<ParamValues> | null;
+  telemetry: TrackingTelemetry;
+  decision: GestureDecision | null;
+}
+
+/**
+ * Unified 100% offline local MediaPipe 4-in-1 Mocap Tracker:
+ * - FaceLandmarker (ARKit 52, 30fps)
+ * - GestureRecognizer (Dual 21-pt Hands + Gesture classification, interleaved 15-20fps)
+ * - PoseLandmarker Lite (Full-body 720p HD & Upper-body Auto-Footwork modes, interleaved 15fps)
+ * - Automatic FPS watchdog with graceful degradation (pose_off -> hand_throttled -> face_only)
+ */
+export class FullBodyMocapTracker {
+  private faceLandmarker: FaceLandmarker | null = null;
+  private gestureRecognizer: GestureRecognizer | null = null;
+  private poseLandmarker: PoseLandmarker | null = null;
+
+  private video: HTMLVideoElement | null = null;
+  private stream: MediaStream | null = null;
+  private running = false;
+  private sessionSeq = 0;
+  private activePoseMode: 'full' | 'upper' = 'full';
+
+  private lastVideoTime = -1;
+  private lastDetectTs = 0;
+  private lastStepMs = performance.now();
+  private frameCounter = 0;
+  private totalFrames = 0;
+  private fpsTimestamp = performance.now();
+  private currentFps = 0;
+
+  private lowFpsSinceMs = 0;
+  private degradedLevel: 'none' | 'pose_off' | 'hand_throttled' | 'face_only' = 'none';
+
+  private calibration = {
+    yaw: 0,
+    pitch: 0,
+    roll: 0,
+    mouthOpen: 0,
+    gazeX: 0,
+    gazeY: 0,
+    blinkL: 0,
+    blinkR: 0,
+    shoulderY: 0.56,
+    hipY: 0.82,
+    ankleLY: 0.94,
+    ankleRY: 0.94,
+    bodyRoll: 0,
+    bodyPitch: 0,
+  };
+
+  private lastRawPose = {
+    yaw: 0,
+    pitch: 0,
+    roll: 0,
+    mouthOpen: 0,
+    gazeX: 0,
+    gazeY: 0,
+    blinkL: 0,
+    blinkR: 0,
+    shoulderY: 0.56,
+    hipY: 0.82,
+    ankleLY: 0.94,
+    ankleRY: 0.94,
+    bodyRoll: 0,
+    bodyPitch: 0,
+  };
+
+  private filters = new Map<ParamId, OneEuroFilter>();
+  private smoothed: Partial<ParamValues> = {};
+  private latestFaceLandmarks: Vec3Landmark[] = [];
+  private latestHandLandmarks: Vec3Landmark[][] = [];
+  private latestPoseLandmarks: Vec3Landmark[] = [];
+
+  private lastHandObs: HandObservation[] = [];
+  private lastPoseObs: PoseObservation | null = null;
+  private prevWristX = new Map<'L' | 'R', { x: number; t: number }>();
+  private prevArmL = 0;
+  private prevArmR = 0;
+  private groovePhase = 0;
+
+  private readonly gestureMachine = new GestureStateMachine();
+
+  public async start(
+    videoEl: HTMLVideoElement,
+    unsupportedMessage = 'Camera access is unavailable.',
+    poseMode: 'full' | 'upper' = 'full'
+  ): Promise<void> {
+    this.stop();
+    const session = this.sessionSeq;
+    this.video = videoEl;
+    this.activePoseMode = poseMode;
+    this.degradedLevel = 'none';
+    this.lowFpsSinceMs = 0;
+    this.gestureMachine.reset();
+
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error(unsupportedMessage);
+      }
+
+      const idealW = poseMode === 'full' ? 1280 : 640;
+      const idealH = poseMode === 'full' ? 720 : 480;
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: idealW },
+          height: { ideal: idealH },
+          facingMode: 'user',
+          frameRate: { ideal: 30 },
+        },
+        audio: false,
+      });
+      if (session !== this.sessionSeq) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      this.stream = stream;
+      await this.attachVideo(this.video);
+      if (session !== this.sessionSeq) return;
+
+      const vision = await import('@mediapipe/tasks-vision');
+      if (session !== this.sessionSeq) return;
+      const fileset = await vision.FilesetResolver.forVisionTasks(WASM_LOCAL);
+      if (session !== this.sessionSeq) return;
+
+      // 1. FaceLandmarker (required core; assign to local first to prevent GPU/WASM leaks on overlapping start())
+      if (!this.faceLandmarker) {
+        const makeFace = (delegate: 'GPU' | 'CPU') =>
+          vision.FaceLandmarker.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: FACE_MODEL_LOCAL, delegate },
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
+            runningMode: 'VIDEO',
+            numFaces: 1,
+          });
+        let inst: FaceLandmarker;
+        try {
+          inst = await makeFace('GPU');
+        } catch {
+          if (session !== this.sessionSeq) return;
+          inst = await makeFace('CPU');
+        }
+        if (session !== this.sessionSeq) {
+          inst.close();
+          return;
+        }
+        this.faceLandmarker = inst;
+      }
+      if (session !== this.sessionSeq) return;
+
+      // 2. GestureRecognizer (dual hands + built-in gesture classification — optional graceful degrade)
+      if (!this.gestureRecognizer) {
+        const makeGesture = (delegate: 'GPU' | 'CPU') =>
+          vision.GestureRecognizer.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: GESTURE_MODEL_LOCAL, delegate },
+            runningMode: 'VIDEO',
+            numHands: 2,
+          });
+        let inst: GestureRecognizer | null = null;
+        try {
+          inst = await makeGesture('GPU');
+        } catch {
+          try {
+            if (session !== this.sessionSeq) return;
+            inst = await makeGesture('CPU');
+          } catch {
+            inst = null;
+          }
+        }
+        if (session !== this.sessionSeq) {
+          inst?.close();
+          return;
+        }
+        this.gestureRecognizer = inst;
+      }
+      if (session !== this.sessionSeq) return;
+
+      // 3. PoseLandmarker Lite (full/upper body — optional graceful degrade)
+      if (!this.poseLandmarker) {
+        const makePose = (delegate: 'GPU' | 'CPU') =>
+          vision.PoseLandmarker.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: POSE_MODEL_LOCAL, delegate },
+            runningMode: 'VIDEO',
+            numPoses: 1,
+          });
+        let inst: PoseLandmarker | null = null;
+        try {
+          inst = await makePose('GPU');
+        } catch {
+          try {
+            if (session !== this.sessionSeq) return;
+            inst = await makePose('CPU');
+          } catch {
+            inst = null;
+          }
+        }
+        if (session !== this.sessionSeq) {
+          inst?.close();
+          return;
+        }
+        this.poseLandmarker = inst;
+      }
+      if (session !== this.sessionSeq) return;
+
+      this.running = true;
+      this.lastStepMs = performance.now();
+      this.fpsTimestamp = this.lastStepMs;
+      this.frameCounter = 0;
+      this.totalFrames = 0;
+      this.currentFps = 0;
+    } catch (err) {
+      if (session !== this.sessionSeq) return;
+      this.stop();
+      throw err;
+    }
+  }
+
+  public async attachVideo(videoEl: HTMLVideoElement): Promise<void> {
+    if (this.video !== videoEl) {
+      if (this.video) this.video.srcObject = null;
+      this.video = videoEl;
+    }
+    const stream = this.stream;
+    if (!stream || videoEl.srcObject === stream) return;
+    this.lastVideoTime = -1;
+    videoEl.srcObject = stream;
+    try {
+      await videoEl.play();
+    } catch (err) {
+      if (this.video === videoEl && this.stream === stream) throw err;
+    }
+  }
+
+  public stop(): void {
+    this.sessionSeq++;
+    this.running = false;
+    this.lastVideoTime = -1;
+    this.latestFaceLandmarks = [];
+    this.latestHandLandmarks = [];
+    this.latestPoseLandmarks = [];
+    this.lastHandObs = [];
+    this.lastPoseObs = null;
+    this.prevWristX.clear();
+    this.prevArmL = 0;
+    this.prevArmR = 0;
+    this.groovePhase = 0;
+    this.smoothed = {};
+    this.filters.clear();
+    this.gestureMachine.reset();
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+    }
+    if (this.video) {
+      this.video.srcObject = null;
+      this.video = null;
+    }
+  }
+
+  public dispose(): void {
+    this.stop();
+    this.faceLandmarker?.close();
+    this.faceLandmarker = null;
+    this.gestureRecognizer?.close();
+    this.gestureRecognizer = null;
+    this.poseLandmarker?.close();
+    this.poseLandmarker = null;
+  }
+
+  public calibrateNeutral(): void {
+    this.calibration = { ...this.lastRawPose };
+    this.degradedLevel = 'none';
+    this.lowFpsSinceMs = 0;
+  }
+
+  public triggerHatPop(intensity = 1.0): void {
+    this.gestureMachine.triggerHatPop(intensity);
+  }
+
+  public resetDegradation(): void {
+    this.degradedLevel = 'none';
+    this.lowFpsSinceMs = 0;
+  }
+
+  public getPoseMode(): 'full' | 'upper' {
+    return this.activePoseMode;
+  }
+
+  public getLandmarks(): Vec3Landmark[] {
+    return this.latestFaceLandmarks;
+  }
+
+  public getHandLandmarks(): Vec3Landmark[][] {
+    return this.latestHandLandmarks;
+  }
+
+  public getPoseLandmarks(): Vec3Landmark[] {
+    return this.latestPoseLandmarks;
+  }
+
+  public isRunning(): boolean {
+    return this.running;
+  }
+
+  public step(
+    config: FaceTrackingConfig,
+    options?: { petEyeCompensation?: boolean; availableParts?: ReadonlySet<string> }
+  ): FullBodyStepResult {
+    if (!this.running || !this.video || !this.faceLandmarker || this.video.readyState < 2) {
+      return {
+        params: null,
+        decision: null,
+        telemetry: {
+          active: this.running,
+          fps: this.currentFps,
+          faceDetected: false,
+          confidence: 0,
+          headYaw: 0,
+          headPitch: 0,
+          headRoll: 0,
+          jawOpen: 0,
+          eyeBlinkL: 0,
+          eyeBlinkR: 0,
+          handDetected: false,
+          poseDetected: false,
+          handConfidence: 0,
+          poseConfidence: 0,
+          degradedLevel: this.degradedLevel,
+        },
+      };
+    }
+
+    const now = performance.now();
+    if (this.video.currentTime === this.lastVideoTime) {
+      return {
+        params: Object.keys(this.smoothed).length ? this.smoothed : null,
+        decision: null,
+        telemetry: {
+          active: true,
+          fps: this.currentFps,
+          faceDetected: this.latestFaceLandmarks.length > 0,
+          confidence: this.latestFaceLandmarks.length > 0 ? 0.96 : 0,
+          headYaw: this.smoothed.ParamAngleX ?? 0,
+          headPitch: this.smoothed.ParamAngleY ?? 0,
+          headRoll: this.smoothed.ParamAngleZ ?? 0,
+          jawOpen: this.smoothed.ParamMouthOpenY ?? 0,
+          eyeBlinkL: 1 - (this.smoothed.ParamEyeLOpen ?? 1),
+          eyeBlinkR: 1 - (this.smoothed.ParamEyeROpen ?? 1),
+          handDetected: this.latestHandLandmarks.length > 0,
+          poseDetected: this.latestPoseLandmarks.length > 0,
+          handConfidence: this.lastHandObs.length > 0 ? 0.9 : 0,
+          poseConfidence: this.lastPoseObs?.confidence ?? 0,
+          degradedLevel: this.degradedLevel,
+        },
+      };
+    }
+
+    const dt = Math.min(Math.max((now - this.lastStepMs) / 1000, 0.004), 0.1);
+    this.lastStepMs = now;
+    this.lastVideoTime = this.video.currentTime;
+    this.frameCounter++;
+    this.totalFrames++;
+    if (now - this.fpsTimestamp >= 1000) {
+      this.currentFps = Math.round((this.frameCounter * 1000) / (now - this.fpsTimestamp));
+      this.frameCounter = 0;
+      this.fpsTimestamp = now;
+
+      // FPS Watchdog: if < 24fps for 3+ consecutive seconds, gracefully step down heavy tasks
+      if (this.currentFps > 0 && this.currentFps < 24) {
+        if (this.lowFpsSinceMs === 0) this.lowFpsSinceMs = now;
+        if (now - this.lowFpsSinceMs >= 3000) {
+          this.lowFpsSinceMs = now;
+          if (this.degradedLevel === 'none') this.degradedLevel = 'pose_off';
+          else if (this.degradedLevel === 'pose_off') this.degradedLevel = 'hand_throttled';
+          else if (this.degradedLevel === 'hand_throttled') this.degradedLevel = 'face_only';
+        }
+      } else {
+        this.lowFpsSinceMs = 0;
+      }
+    }
+
+    // Strictly monotonic integer timestamp required by MediaPipe VIDEO mode
+    const detectTs = Math.max(this.lastDetectTs + 1, Math.floor(now));
+    this.lastDetectTs = detectTs;
+
+    // --- 1. FaceLandmarker (every frame, wrapped safely against transient 0x0 video frames) ---
+    let faceResult: ReturnType<FaceLandmarker['detectForVideo']> | null = null;
+    try {
+      if (this.video.videoWidth > 0 && this.video.videoHeight > 0) {
+        faceResult = this.faceLandmarker.detectForVideo(this.video, detectTs);
+      }
+    } catch {
+      faceResult = null;
+    }
+    const hasFace = Boolean(faceResult?.faceLandmarks && faceResult.faceLandmarks.length > 0);
+    this.latestFaceLandmarks = hasFace && faceResult ? faceResult.faceLandmarks[0] : [];
+
+    const mirrorSign = config.mirror ? -1 : 1;
+    const target: Partial<ParamValues> = {};
+    let faceCue: FaceCueObservation | null = null;
+    let blinkL = 0;
+    let blinkR = 0;
+
+    if (hasFace && faceResult) {
+      const bs: Record<string, number> = {};
+      if (faceResult.faceBlendshapes && faceResult.faceBlendshapes[0]) {
+        for (const cat of faceResult.faceBlendshapes[0].categories) {
+          bs[cat.categoryName] = cat.score;
+        }
+      }
+
+      let rawYaw = 0;
+      let rawPitch = 0;
+      let rawRoll = 0;
+      if (faceResult.facialTransformationMatrixes && faceResult.facialTransformationMatrixes[0]) {
+        const euler = matrixToEulerDeg(faceResult.facialTransformationMatrixes[0].data);
+        rawYaw = euler.yaw;
+        rawPitch = euler.pitch;
+        rawRoll = euler.roll;
+      }
+
+      const rawJaw = bs.jawOpen ?? 0;
+      const headSens = config.headSensitivity;
+      const eyeSens = config.eyeSensitivity;
+      const mouthSens = config.mouthSensitivity;
+
+      const yawDeg = clamp((rawYaw - this.calibration.yaw) * 1.18 * headSens * mirrorSign, -30, 30);
+      const pitchDeg = clamp(-(rawPitch - this.calibration.pitch) * 1.28 * headSens, -30, 30);
+      const rollDeg = clamp((rawRoll - this.calibration.roll) * 1.08 * headSens * mirrorSign, -30, 30);
+
+      blinkL = bs.eyeBlinkLeft ?? 0;
+      blinkR = bs.eyeBlinkRight ?? 0;
+      const wideL = bs.eyeWideLeft ?? 0;
+      const wideR = bs.eyeWideRight ?? 0;
+      const squintL = bs.eyeSquintLeft ?? 0;
+      const squintR = bs.eyeSquintRight ?? 0;
+      const lookOutL = bs.eyeLookOutLeft ?? 0;
+      const lookInL = bs.eyeLookInLeft ?? 0;
+      const lookOutR = bs.eyeLookOutRight ?? 0;
+      const lookInR = bs.eyeLookInRight ?? 0;
+      const lookUp = ((bs.eyeLookUpLeft ?? 0) + (bs.eyeLookUpRight ?? 0)) * 0.5;
+      const lookDownL = bs.eyeLookDownLeft ?? 0;
+      const lookDownR = bs.eyeLookDownRight ?? 0;
+      const lookDown = (lookDownL + lookDownR) * 0.5;
+
+      const eyeGaze = computeEyeAndGazeParams({
+        blinkL,
+        blinkR,
+        wideL,
+        wideR,
+        lookOutL,
+        lookInL,
+        lookOutR,
+        lookInR,
+        lookUp,
+        lookDown,
+        lookDownL,
+        lookDownR,
+        eyeSensitivity: eyeSens,
+        mirror: config.mirror,
+        petMode: Boolean(options?.petEyeCompensation),
+        calibrationGazeX: this.calibration.gazeX,
+        calibrationGazeY: this.calibration.gazeY,
+        calibrationBlinkL: this.calibration.blinkL,
+        calibrationBlinkR: this.calibration.blinkR,
+      });
+
+      this.lastRawPose.yaw = rawYaw;
+      this.lastRawPose.pitch = rawPitch;
+      this.lastRawPose.roll = rawRoll;
+      this.lastRawPose.mouthOpen = rawJaw;
+      this.lastRawPose.gazeX = eyeGaze.rawGazeX;
+      this.lastRawPose.gazeY = eyeGaze.rawGazeY;
+      this.lastRawPose.blinkL = blinkL;
+      this.lastRawPose.blinkR = blinkR;
+
+      const smileScoreL = clamp((bs.mouthSmileLeft ?? 0) * 0.72 + squintL * 0.65, 0, 1);
+      const smileScoreR = clamp((bs.mouthSmileRight ?? 0) * 0.72 + squintR * 0.65, 0, 1);
+
+      const browUpInner = bs.browInnerUp ?? 0;
+      const browUpL = bs.browOuterUpLeft ?? 0;
+      const browUpR = bs.browOuterUpRight ?? 0;
+      const browDownL = bs.browDownLeft ?? 0;
+      const browDownR = bs.browDownRight ?? 0;
+      const rawBrowLY = clamp((browUpL * 0.72 + browUpInner * 0.52 - browDownL * 1.15) * 1.28, -1, 1);
+      const rawBrowRY = clamp((browUpR * 0.72 + browUpInner * 0.52 - browDownR * 1.15) * 1.28, -1, 1);
+      const rawBrowLAngle = clamp((browUpInner - browDownL) * 0.95, -1, 1);
+      const rawBrowRAngle = clamp((browUpInner - browDownR) * 0.95, -1, 1);
+      const rawBrowLForm = clamp((browUpL + browUpInner * 0.5 - browDownL) * 0.85, -1, 1);
+      const rawBrowRForm = clamp((browUpR + browUpInner * 0.5 - browDownR) * 0.85, -1, 1);
+
+      const mouthOpenY = clamp((rawJaw - this.calibration.mouthOpen * 0.5) * 1.78 * mouthSens, 0, 1);
+      const smileAvg = ((bs.mouthSmileLeft ?? 0) + (bs.mouthSmileRight ?? 0)) * 0.5;
+      const frownAvg = ((bs.mouthFrownLeft ?? 0) + (bs.mouthFrownRight ?? 0)) * 0.5;
+      const pucker = clamp((bs.mouthPucker ?? 0) * 1.45 * mouthSens, 0, 1);
+      const funnel = clamp((bs.mouthFunnel ?? 0) * 1.55 * mouthSens, 0, 1);
+      const mouthSide = ((bs.mouthRight ?? 0) - (bs.mouthLeft ?? 0)) * 1.5 * mirrorSign;
+      const mouthForm = clamp(smileAvg * 1.4 - frownAvg * 1.15 - pucker * 0.55, -1, 1);
+      const cheekPuff = clamp((bs.cheekPuff ?? 0) * 1.5, 0, 1);
+      const cheek = clamp(0.2 + smileAvg * 0.72 + cheekPuff * 0.35 + (bs.cheekSquintLeft ?? 0) * 0.25, 0, 1);
+
+      faceCue = {
+        eyeWideAvg: (wideL + wideR) * 0.5,
+        jawOpen: mouthOpenY,
+        mouthFunnel: funnel,
+        smileAvg,
+      };
+
+      target.ParamAngleX = yawDeg;
+      target.ParamAngleY = pitchDeg;
+      target.ParamAngleZ = rollDeg;
+      target.ParamBodyAngleX = clamp(yawDeg * 0.36, -15, 15);
+      target.ParamBodyAngleY = clamp(pitchDeg * 0.22, -10, 10);
+      target.ParamBodyAngleZ = clamp(rollDeg * 0.4, -12, 12);
+      target.ParamEyeLOpen = eyeGaze.eyeLOpen;
+      target.ParamEyeROpen = eyeGaze.eyeROpen;
+      target.ParamEyeLSmile = config.mirror ? smileScoreR : smileScoreL;
+      target.ParamEyeRSmile = config.mirror ? smileScoreL : smileScoreR;
+      target.ParamEyeBallX = eyeGaze.gazeX;
+      target.ParamEyeBallY = eyeGaze.gazeY;
+      target.ParamBrowLY = config.mirror ? rawBrowRY : rawBrowLY;
+      target.ParamBrowRY = config.mirror ? rawBrowLY : rawBrowRY;
+      target.ParamBrowLAngle = config.mirror ? rawBrowRAngle : rawBrowLAngle;
+      target.ParamBrowRAngle = config.mirror ? rawBrowLAngle : rawBrowRAngle;
+      target.ParamBrowLForm = config.mirror ? rawBrowRForm : rawBrowLForm;
+      target.ParamBrowRForm = config.mirror ? rawBrowLForm : rawBrowRForm;
+      target.ParamMouthOpenY = mouthOpenY;
+      target.ParamMouthForm = mouthForm;
+      target.ParamMouthFunnel = funnel;
+      target.ParamMouthPucker = pucker;
+      target.ParamMouthX = clamp(mouthSide, -1, 1);
+      target.ParamCheekPuff = cheekPuff;
+      target.ParamCheek = cheek;
+    }
+
+    // --- 2. Interleaved GestureRecognizer (Hand 21-pt + Gesture, every 2 or 3 frames) ---
+    const allowHand = config.enableHandTracking && this.gestureRecognizer !== null && this.degradedLevel !== 'face_only';
+    const handInterval = this.degradedLevel === 'hand_throttled' ? 3 : 2;
+    if (allowHand && this.totalFrames % handInterval === 0) {
+      let gRes: ReturnType<GestureRecognizer['recognizeForVideo']> | null = null;
+      try {
+        if (this.video.videoWidth > 0 && this.video.videoHeight > 0) {
+          gRes = this.gestureRecognizer!.recognizeForVideo(this.video, detectTs);
+        }
+      } catch {
+        gRes = null;
+      }
+      if (gRes) {
+        const handsOut: HandObservation[] = [];
+        const lmLists: Vec3Landmark[][] = [];
+        const count = gRes.landmarks?.length ?? 0;
+        for (let i = 0; i < count; i++) {
+          const lms = gRes.landmarks[i];
+          lmLists.push(lms);
+          const cat = gRes.gestures?.[i]?.[0];
+          const handed = gRes.handedness?.[i]?.[0]?.categoryName ?? 'Right';
+          const rawSide: 'L' | 'R' = handed === 'Left' ? 'L' : 'R';
+          const side: 'L' | 'R' = config.mirror ? rawSide : rawSide === 'L' ? 'R' : 'L';
+          const wristX = lms[0]?.x ?? 0.5;
+          const prev = this.prevWristX.get(side);
+          const velX = prev && now > prev.t ? (wristX - prev.x) / Math.max(0.016, (now - prev.t) / 1000) : 0;
+          this.prevWristX.set(side, { x: wristX, t: now });
+          handsOut.push({
+            side,
+            gestureName: cat?.categoryName ?? 'None',
+            gestureScore: cat?.score ?? 0,
+            landmarks: lms,
+            wristVelX: velX,
+          });
+        }
+        this.latestHandLandmarks = lmLists;
+        this.lastHandObs = handsOut;
+      }
+    } else if (!allowHand) {
+      this.latestHandLandmarks = [];
+      this.lastHandObs = [];
+    }
+
+    // --- 3. Interleaved PoseLandmarker Lite (Full / Upper body, staggered on odd frames) ---
+    const allowPose =
+      config.enablePoseTracking &&
+      this.poseLandmarker !== null &&
+      this.degradedLevel === 'none';
+    if (allowPose && this.totalFrames % 2 === 1) {
+      let pRes: ReturnType<PoseLandmarker['detectForVideo']> | null = null;
+      try {
+        if (this.video.videoWidth > 0 && this.video.videoHeight > 0) {
+          pRes = this.poseLandmarker!.detectForVideo(this.video, detectTs);
+        }
+      } catch {
+        pRes = null;
+      }
+      const plm = pRes?.landmarks?.[0];
+      if (plm && plm.length >= 29) {
+        this.latestPoseLandmarks = plm;
+        const lSh = plm[11];
+        const rSh = plm[12];
+        const lWr = plm[15];
+        const rWr = plm[16];
+        const lHip = plm[23];
+        const rHip = plm[24];
+        const lAnkle = plm[27];
+        const rAnkle = plm[28];
+
+        const shMidY = (lSh.y + rSh.y) * 0.5;
+        const shSpan = Math.max(0.08, Math.hypot(lSh.x - rSh.x, lSh.y - rSh.y));
+        const hipMidY = (lHip.y + rHip.y) * 0.5;
+
+        const rawRollDeg = Math.atan2(lSh.y - rSh.y, lSh.x - rSh.x) * (180 / Math.PI);
+        // Normalize roll around 0 (since lSh.x > rSh.x in webcam coords -> angle near 0 or ±180)
+        let normRoll = rawRollDeg;
+        if (normRoll > 90) normRoll -= 180;
+        if (normRoll < -90) normRoll += 180;
+
+        // Torso pitch proxy: nose-to-shoulder vertical compression
+        const noseY = plm[0]?.y ?? shMidY - 0.16;
+        const rawPitch = ((shMidY - noseY) / shSpan - 0.72) * 35;
+
+        this.lastRawPose.shoulderY = shMidY;
+        this.lastRawPose.hipY = hipMidY;
+        this.lastRawPose.ankleLY = lAnkle.y;
+        this.lastRawPose.ankleRY = rAnkle.y;
+        this.lastRawPose.bodyRoll = normRoll;
+        this.lastRawPose.bodyPitch = rawPitch;
+
+        // Continuous arm raise [-1..1] mapped from wrist relative to shoulder
+        const armRawL = clamp((lSh.y - lWr.y) / (shSpan * 1.25), -1, 1);
+        const armRawR = clamp((rSh.y - rWr.y) / (shSpan * 1.25), -1, 1);
+        const mappedArmL = config.mirror ? armRawR : armRawL;
+        const mappedArmR = config.mirror ? armRawL : armRawR;
+
+        const armDelta = (Math.abs(mappedArmL - this.prevArmL) + Math.abs(mappedArmR - this.prevArmR)) / Math.max(0.02, dt);
+        this.prevArmL = mappedArmL;
+        this.prevArmR = mappedArmR;
+
+        const bodyRoll = clamp((normRoll - this.calibration.bodyRoll) * 0.9 * mirrorSign, -12, 12);
+        const bodyPitch = clamp(rawPitch - this.calibration.bodyPitch, -10, 10);
+        const bodyYaw = clamp((lSh.z - rSh.z) * 28 * mirrorSign, -15, 15);
+
+        // Full-body vs Upper-body vertical bounce & stepping shoes!
+        let bounceY = 0;
+        let legL = 0;
+        let legR = 0;
+
+        if (config.poseMode === 'full') {
+          // Real full-body jump/crouch & ankle step tracking
+          bounceY = clamp((this.calibration.shoulderY - shMidY) / (shSpan * 0.48), -1, 1);
+          const liftL = clamp((this.calibration.ankleLY - lAnkle.y) / (shSpan * 0.36), 0, 1);
+          const liftR = clamp((this.calibration.ankleRY - rAnkle.y) / (shSpan * 0.36), 0, 1);
+          legL = config.mirror ? liftR : liftL;
+          legR = config.mirror ? liftL : liftR;
+        } else {
+          // Upper-body groove mode: synthesize cute Q-elastic bounce & alternating shoe steps from shoulder rhythm & sway!
+          bounceY = clamp((this.calibration.shoulderY - shMidY) / (shSpan * 0.36), -0.9, 0.9);
+          const swayFactor = clamp(Math.abs(bodyRoll) / 7.5 + Math.abs(bounceY) * 0.7, 0, 1);
+          this.groovePhase += dt * (4.2 + swayFactor * 3.8);
+          if (swayFactor > 0.14) {
+            const sideBias = bodyRoll / 10;
+            legL = clamp((Math.max(0, sideBias) * 0.7 + Math.max(0, Math.sin(this.groovePhase)) * 0.45) * swayFactor, 0, 1);
+            legR = clamp((Math.max(0, -sideBias) * 0.7 + Math.max(0, -Math.sin(this.groovePhase)) * 0.45) * swayFactor, 0, 1);
+          }
+        }
+
+        const conf = Math.min(lSh.visibility ?? 0.9, rSh.visibility ?? 0.9);
+        this.lastPoseObs = {
+          detected: true,
+          confidence: conf,
+          shoulderY: shMidY,
+          bodyBounceY: bounceY,
+          bodyPitchDeg: bodyPitch,
+          armEnergy: clamp(armDelta * 0.25 + (Math.max(0, mappedArmL) + Math.max(0, mappedArmR)) * 0.35, 0, 1.5),
+        };
+
+        target.ParamBodyAngleX = bodyYaw;
+        target.ParamBodyAngleY = bodyPitch;
+        target.ParamBodyAngleZ = bodyRoll;
+        target.ParamBodyY = bounceY;
+        target.ParamArmL = mappedArmL;
+        target.ParamArmR = mappedArmR;
+        target.ParamLegL = legL;
+        target.ParamLegR = legR;
+      } else {
+        this.latestPoseLandmarks = [];
+        this.lastPoseObs = null;
+      }
+    } else if (!allowPose) {
+      this.latestPoseLandmarks = [];
+      this.lastPoseObs = null;
+      // Smoothly return jump/step channels to 0 so mascot never freezes mid-jump on pose degrade or toggle OFF!
+      target.ParamBodyY = 0;
+      target.ParamLegL = 0;
+      target.ParamLegR = 0;
+      // Fallback: drive gentle arm raise from hand height if Pose is off but Hands are on
+      if (this.lastHandObs.length > 0) {
+        for (const h of this.lastHandObs) {
+          const wy = h.landmarks[0]?.y ?? 0.65;
+          const raise = clamp((0.68 - wy) * 2.4, -0.7, 1.0);
+          if (h.side === 'L') target.ParamArmL = raise;
+          else target.ParamArmR = raise;
+        }
+      }
+    }
+
+    // --- 4. Gesture & Alive Hat State Machine ---
+    const decision = this.gestureMachine.step(now, dt, this.lastHandObs, this.lastPoseObs, faceCue, {
+      autoGestureSwap: config.autoGestureSwap,
+      micLocked: config.micLocked,
+      availableParts: options?.availableParts,
+    });
+    Object.assign(target, decision.paramOverrides);
+
+    // --- 5. Per-channel One-Euro Filtering ---
+    const baseMinCutoff = 0.65 + (1 - config.smoothing) * 3.8;
+    const baseBeta = 0.02 + (1 - config.smoothing) * 0.14;
+
+    for (const key of Object.keys(target) as ParamId[]) {
+      const val = target[key]!;
+      let f = this.filters.get(key);
+      const isSnappy = key.includes('Eye') || key.includes('Mouth') || key.includes('Hat') || key.includes('Arm');
+      const minC = isSnappy ? baseMinCutoff * 1.6 : baseMinCutoff;
+      const beta = isSnappy ? baseBeta * 1.8 : baseBeta;
+      if (!f) {
+        f = new OneEuroFilter(minC, beta);
+        this.filters.set(key, f);
+      } else {
+        f.setParams(minC, beta);
+      }
+      this.smoothed[key] = f.filter(val, dt);
+    }
+
+    return {
+      params: Object.keys(this.smoothed).length > 0 ? this.smoothed : null,
+      decision,
+      telemetry: {
+        active: true,
+        fps: this.currentFps,
+        faceDetected: hasFace,
+        confidence: hasFace ? 0.97 : 0,
+        headYaw: this.smoothed.ParamAngleX ?? 0,
+        headPitch: this.smoothed.ParamAngleY ?? 0,
+        headRoll: this.smoothed.ParamAngleZ ?? 0,
+        jawOpen: this.smoothed.ParamMouthOpenY ?? 0,
+        eyeBlinkL: blinkL,
+        eyeBlinkR: blinkR,
+        handDetected: this.latestHandLandmarks.length > 0,
+        poseDetected: this.latestPoseLandmarks.length > 0,
+        handConfidence: this.lastHandObs.length > 0 ? 0.92 : 0,
+        poseConfidence: this.lastPoseObs?.confidence ?? 0,
+        activeGesture: decision.gesture,
+        activeGestureLabel: decision.gestureLabel,
+        degradedLevel: this.degradedLevel,
+      },
+    };
+  }
+}

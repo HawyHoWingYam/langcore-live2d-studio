@@ -16,6 +16,18 @@
     "bangsShadow": {
       "alpha": 0.0,
       "offsetY": 0.0
+    },
+    "eyeGaze": {
+      "irisX": 4.5,
+      "irisUpY": 3.5,
+      "irisDownY": 3.5,
+      "pupilX": 5.0,
+      "pupilUpY": 4.0,
+      "pupilDownY": 4.0,
+      "highlightMainX": 3.8,
+      "highlightMainY": 3.0,
+      "highlightSubX": 2.4,
+      "highlightSubY": 2.0
     }
   },
   "props": [
@@ -30,7 +42,35 @@
         "ja": "金箔おむすび",
         "ko": "금박 주먹밥"
       },
-      "keywords": "金饭团 开奖 好运 golden onigiri prize"
+      "keywords": "金饭团 开奖 好运 golden onigiri prize",
+      "autoArmL": "arm_L"
+    },
+    {
+      "id": "prop_trophy",
+      "icon": "🏆",
+      "attach": "hand_L",
+      "label": {
+        "zh-CN": "迷你金奖杯",
+        "zh-TW": "迷你金獎盃",
+        "en": "Gold Award Trophy",
+        "ja": "ミニ金トロフィー",
+        "ko": "미니 황금 트로피"
+      },
+      "keywords": "奖杯 颁奖 大奖 trophy award grand",
+      "autoArmL": "arm_L"
+    },
+    {
+      "id": "prop_void_sweat",
+      "icon": "💧",
+      "attach": "head_float",
+      "label": {
+        "zh-CN": "补抽蓝汗滴",
+        "zh-TW": "補抽藍汗滴",
+        "en": "Redraw Sweat Drop",
+        "ja": "再抽選あせ",
+        "ko": "재추첨 땀방울"
+      },
+      "keywords": "汗滴 补抽 缺席 尴尬 sweat redraw void"
     },
     {
       "id": "prop_matsuri_fan",
@@ -39,24 +79,167 @@
       "label": {
         "zh-CN": "祭典应援扇",
         "zh-TW": "祭典應援扇",
-        "en": "Matsuri Fan",
+        "en": "Matsuri Cheer Fan",
         "ja": "祭りうちわ",
         "ko": "축제 응원 부채"
       },
-      "keywords": "应援 扇子 祭典 蓄力 matsuri fan cheer"
+      "keywords": "应援 扇子 祭典 蓄力 matsuri fan cheer",
+      "autoArmL": "arm_L_cheer"
     },
     {
-      "id": "prop_void_sweat",
-      "icon": "💧",
+      "id": "prop_cheer_glowstick",
+      "icon": "✨",
+      "attach": "hand_L",
+      "label": {
+        "zh-CN": "双支应援棒",
+        "zh-TW": "雙支應援棒",
+        "en": "Crossed Cheer Lightsticks",
+        "ja": "ペンライト2本",
+        "ko": "응원봉 세트"
+      },
+      "keywords": "应援棒 荧光棒 加油 打call glowstick lightstick cheer",
+      "autoArmL": "arm_L_cheer"
+    },
+    {
+      "id": "prop_headband_ganbatte",
+      "icon": "🎌",
+      "attach": "head",
+      "label": {
+        "zh-CN": "必胜加油头带",
+        "zh-TW": "必勝加油頭帶",
+        "en": "Ganbatte Headband",
+        "ja": "必勝ハチマキ",
+        "ko": "필승 머리띠"
+      },
+      "keywords": "头带 必胜 加油 应援 headband ganbatte cheer",
+      "hidesParts": [
+        "headdress_top_hat"
+      ]
+    },
+    {
+      "id": "prop_feast_rice_chopsticks",
+      "icon": "🍚",
+      "attach": "hand_L",
+      "label": {
+        "zh-CN": "开饭热气饭碗",
+        "zh-TW": "開飯熱氣飯碗",
+        "en": "Feast Rice Bowl",
+        "ja": "ほかほかご飯",
+        "ko": "따끈한 밥그릇"
+      },
+      "keywords": "开饭 吃饭 饭碗 筷子 美味 feast rice bowl dinner",
+      "autoArmL": "arm_L"
+    },
+    {
+      "id": "prop_hana_onigiri_snack",
+      "icon": "🍙",
+      "attach": "hand_L",
+      "label": {
+        "zh-CN": "华御结招牌饭团",
+        "zh-TW": "華御結招牌飯糰",
+        "en": "Hana-Musubi Onigiri",
+        "ja": "華御結おむすび",
+        "ko": "하나무스비 주먹밥"
+      },
+      "keywords": "华御结 饭团 吃货 美味 hana musubi onigiri snack eat",
+      "autoArmL": "arm_L"
+    },
+    {
+      "id": "prop_full_tea_cup",
+      "icon": "🍵",
+      "attach": "hand_L",
+      "label": {
+        "zh-CN": "吃饱热抹茶杯",
+        "zh-TW": "吃飽熱抹茶杯",
+        "en": "Cozy Matcha Tea",
+        "ja": "ほっこり抹茶",
+        "ko": "따뜻한 말차잔"
+      },
+      "keywords": "吃饱 抹茶 茶杯 满足 full satisfied tea matcha",
+      "autoArmL": "arm_L"
+    },
+    {
+      "id": "prop_party_popper",
+      "icon": "🎉",
+      "attach": "hand_L",
+      "label": {
+        "zh-CN": "派对庆祝拉炮",
+        "zh-TW": "派對慶祝拉炮",
+        "en": "Party Popper",
+        "ja": "クラッカー",
+        "ko": "파티 폭죽"
+      },
+      "keywords": "拉炮 彩带 庆祝 玩得开心 派对 party popper celebrate",
+      "autoArmL": "arm_L_cheer"
+    },
+    {
+      "id": "prop_party_shades",
+      "icon": "🕶️",
+      "attach": "head",
+      "label": {
+        "zh-CN": "酷炫派对墨镜",
+        "zh-TW": "酷炫派對墨鏡",
+        "en": "Cool Party Shades",
+        "ja": "パーティーサングラス",
+        "ko": "파티 선글라스"
+      },
+      "keywords": "墨镜 耍酷 玩得开心 跳舞 shades sunglasses cool party"
+    },
+    {
+      "id": "prop_floating_hearts_notes",
+      "icon": "💕",
       "attach": "head_float",
       "label": {
-        "zh-CN": "补抽汗滴",
-        "zh-TW": "補抽汗滴",
-        "en": "Redraw Sweat",
-        "ja": "再抽選あせ",
-        "ko": "재추첨 땀방울"
+        "zh-CN": "飘浮爱心与音符",
+        "zh-TW": "飄浮愛心與音符",
+        "en": "Floating Hearts & Notes",
+        "ja": "ハートと音符",
+        "ko": "하트와 음표"
       },
-      "keywords": "汗滴 补抽 缺席 sweat redraw void"
+      "keywords": "爱心 音符 开心 跳舞 比心 hearts notes music vibes"
+    },
+    {
+      "id": "prop_glowstick_R",
+      "icon": "🔴",
+      "attach": "hand_R",
+      "label": {
+        "zh-CN": "右手红应援棒",
+        "zh-TW": "右手紅應援棒",
+        "en": "Right Red Lightstick",
+        "ja": "右手赤ペンライト",
+        "ko": "오른손 빨간 응원봉"
+      },
+      "keywords": "右手 红棒 应援 打call 跳舞 glowstick red right",
+      "autoArmR": "arm_R_cheer"
+    },
+    {
+      "id": "prop_glowstick_L",
+      "icon": "🟡",
+      "attach": "hand_L",
+      "label": {
+        "zh-CN": "左手金应援棒",
+        "zh-TW": "左手金應援棒",
+        "en": "Left Gold Lightstick",
+        "ja": "左手金ペンライト",
+        "ko": "왼손 금색 응원봉"
+      },
+      "keywords": "左手 金棒 应援 打call 跳舞 glowstick gold left",
+      "autoArmL": "arm_L_cheer"
+    },
+    {
+      "id": "prop_feast_bowl_plain",
+      "icon": "🍚",
+      "attach": "hand_L",
+      "label": {
+        "zh-CN": "吃饭端碗（配筷子）",
+        "zh-TW": "吃飯端碗（配筷子）",
+        "en": "Eating Rice Bowl",
+        "ja": "ごはん茶碗",
+        "ko": "식사용 밥그릇"
+      },
+      "keywords": "吃饭 端碗 筷子 开吃 eating bowl chopsticks",
+      "autoArmL": "arm_L",
+      "autoArmR": "arm_R_chopsticks"
     }
   ],
   "license": "Proprietary - Hyakunousha Annual Dinner Original Asset",
@@ -64,36 +247,36 @@
     "zh-CN": {
       "name": "饭团司仪 AI MC",
       "studioTitle": "百农社 AI MC Studio",
-      "tagline": "华御结年会 3D 饭团吉祥物主持 · 32 层零颈部撕裂绑定",
-      "featureHint": "硬件遮罩眼神与 AIUEO 口型、黑金礼帽弹跳与三件年会道具",
-      "keywords": "饭团 华御结 百农社 司仪 onigiri mc host"
+      "tagline": "华御结年会 3D 饭团吉祥物 v2 · 像素锁定全表情・全姿势・满血动捕",
+      "featureHint": "3D 五官、活体可脱礼帽、Q 弹律动跳舞、15 件年会美食道具与 Face+Hand+Pose 离线动捕",
+      "keywords": "饭团 华御结 百农社 司仪 onigiri mc host dance mocap"
     },
     "zh-TW": {
       "name": "飯糰司儀 AI MC",
       "studioTitle": "百農社 AI MC Studio",
-      "tagline": "華御結年會 3D 飯糰吉祥物主持 · 32 層零頸部撕裂綁定",
-      "featureHint": "硬體遮罩眼神與 AIUEO 口型、黑金禮帽彈跳與三件年會道具",
-      "keywords": "飯糰 華御結 百農社 司儀 onigiri mc host"
+      "tagline": "華御結年會 3D 飯糰吉祥物 v2 · 像素鎖定全表情・全姿勢・滿血動捕",
+      "featureHint": "3D 五官、活體可脫禮帽、Q 彈律動跳舞、15 件年會美食道具與 Face+Hand+Pose 離線動捕",
+      "keywords": "飯糰 華御結 百農社 司儀 onigiri mc host dance mocap"
     },
     "en": {
       "name": "Onigiri AI MC",
       "studioTitle": "Hyakunousha AI MC Studio",
-      "tagline": "3D Rice-Ball Gala Host Mascot · 32-Part Rig",
-      "featureHint": "Stencil eyes & AIUEO lip-sync, bouncy bowler hat & 3 gala props",
-      "keywords": "onigiri riceball mc host hyakunousha hana-musubi"
+      "tagline": "3D Rice-Ball Gala Host v2 · Full Poses, Props & Offline Mocap",
+      "featureHint": "3D NB3 facial rig, alive detachable hat, Q-elastic dance physics & 15 gala props",
+      "keywords": "onigiri riceball mc host hyakunousha hana-musubi dance mocap"
     },
     "ja": {
       "name": "おむすび司会 AI MC",
       "studioTitle": "百農社 AI MC Studio",
-      "tagline": "華御結 忘年会・新年会 3Dおむすび司会マスコット",
-      "featureHint": "ステンシル瞳＆AIUEOリップシンク・シルクハット物理＆小道具3種",
+      "tagline": "華御結 忘年会 3Dおむすび司会 v2・全身モーション＆15種小道具",
+      "featureHint": "3D表情切替・動くシルクハット・ぷにぷにダンス変形＆オフライン顔手姿勢トラッキング",
       "keywords": "おむすび おにぎり 司会 百農社 華御結 onigiri mc"
     },
     "ko": {
       "name": "주먹밥 사회자 AI MC",
       "studioTitle": "백농사 AI MC Studio",
-      "tagline": "하나무스비 연례 만찬 3D 주먹밥 마스코트 호스트",
-      "featureHint": "스텐실 시선 추적 및 AIUEO 립싱크, 중절모 물리 효과와 소품 3종",
+      "tagline": "하나무스비 연례 만찬 3D 주먹밥 호스트 v2 · 전신 모캡",
+      "featureHint": "3D 표정 전환, 움직이는 중절모, 댄스 물리 효과 및 15종 소품",
       "keywords": "주먹밥 오니기리 사회자 호스트 onigiri mc"
     }
   }

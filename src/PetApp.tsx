@@ -31,7 +31,9 @@ import {
 } from './types/petBridge';
 import { Live2DPhysicsEngine } from './engine/physics';
 import { Live2DWebGLRenderer } from './engine/webglRenderer';
-import { AudioLipSyncAnalyzer, WebcamFaceTracker } from './engine/faceTracker';
+import { AudioLipSyncAnalyzer } from './engine/faceTracker';
+import { FullBodyMocapTracker } from './engine/fullBodyMocap';
+import { resolvePartVisibilityWithRules } from './engine/gestureStateMachine';
 import { AgentDriverEngine } from './engine/agentDriver';
 import { PetBridgeSocket } from './bridge/petBridgeClient';
 import { useI18n } from './i18n/translations';
@@ -142,7 +144,10 @@ export function PetApp() {
 
   const rendererRef = useRef<Live2DWebGLRenderer | null>(null);
   const physicsRef = useRef<Live2DPhysicsEngine>(new Live2DPhysicsEngine());
-  const trackerRef = useRef<WebcamFaceTracker>(new WebcamFaceTracker());
+  const trackerRef = useRef<FullBodyMocapTracker>(new FullBodyMocapTracker());
+  const manifestRef = useRef<import('./types/live2d').RigManifest | null>(null);
+  const pendingPartPatchRef = useRef<Record<string, boolean>>({});
+  const loadedPackIdRef = useRef<string | null>(null);
   const audioRef = useRef<AudioLipSyncAnalyzer>(new AudioLipSyncAnalyzer());
   const socketRef = useRef<PetBridgeSocket | null>(null);
   const agentDriverRef = useRef<AgentDriverEngine | null>(null);
@@ -287,7 +292,11 @@ export function PetApp() {
   const startPetWebcam = useCallback(async () => {
     const video = videoRef.current;
     if (!video || trackerRef.current.isRunning() || webcamStartPromiseRef.current) return;
-    const start = trackerRef.current.start(video, t.cameraUnsupported);
+    const start = trackerRef.current.start(
+      video,
+      t.cameraUnsupported,
+      trackingConfigRef.current.poseMode
+    );
     webcamStartPromiseRef.current = start;
     try {
       await start;
@@ -354,7 +363,7 @@ export function PetApp() {
       }
       rendererRef.current?.dispose();
       rendererRef.current = null;
-      trackerRef.current.stop();
+      trackerRef.current.dispose();
       audioRef.current.stop();
     };
   }, []);
@@ -381,10 +390,28 @@ export function PetApp() {
         const rawJson: unknown = await res.json();
         const data = parseRigManifest(rawJson, pack.id);
         if (cancelled) return;
+        manifestRef.current = data;
+        // Initialize partStates cleanly from rig manifest (prevents cross-character stale leaks & drops!)
+        const initialParts: PetPartStateMap = {};
+        for (const p of data.parts) {
+          initialParts[p.id] = { visible: p.visible, opacity: p.opacity };
+        }
+        const carryPrev = loadedPackIdRef.current === pack.id ? partStatesRef.current : {};
+        for (const [k, v] of Object.entries(carryPrev)) {
+          if (initialParts[k]) initialParts[k] = { ...v };
+        }
+        loadedPackIdRef.current = pack.id;
+        let resolvedParts = initialParts;
+        if (Object.keys(pendingPartPatchRef.current).length > 0) {
+          const queued = pendingPartPatchRef.current;
+          pendingPartPatchRef.current = {};
+          resolvedParts = resolvePartVisibilityWithRules(initialParts, queued, data, pack.props);
+        }
+        partStatesRef.current = resolvedParts;
         physicsRef.current.reset();
         if (rendererRef.current) {
           await rendererRef.current.loadRig(data, pack.render);
-          if (!cancelled && Object.keys(partStatesRef.current).length > 0) {
+          if (!cancelled) {
             rendererRef.current.updatePartState(partStatesRef.current);
           }
           if (!cancelled) {
@@ -463,14 +490,33 @@ export function PetApp() {
         if (msg.type === 'state:sync') {
           applySyncState(msg.state);
         } else if (msg.type === 'frame:params') {
-          remoteFrameRef.current = msg.frame;
-          if (msg.frame.source === 'manual' && !msg.frame.mouthOnly) {
-            for (const [k, v] of Object.entries(msg.frame.params)) {
-              if (typeof v === 'number') {
-                manualParamsRef.current[k as ParamId] = v;
-              }
+          if (msg.frame.partVisibility && Object.keys(msg.frame.partVisibility).length > 0) {
+            if (!manifestRef.current) {
+              Object.assign(pendingPartPatchRef.current, msg.frame.partVisibility);
+            } else {
+              const pack =
+                findCharacterPack(characterIdRef.current) ?? getCharacterPack(DEFAULT_CHARACTER_ID);
+              const next = resolvePartVisibilityWithRules(
+                partStatesRef.current,
+                msg.frame.partVisibility,
+                manifestRef.current,
+                pack.props
+              );
+              partStatesRef.current = next;
+              rendererRef.current?.updatePartState(next);
             }
-            targetParamsRef.current = null;
+          }
+          const hasFrameParams = Object.keys(msg.frame.params).length > 0;
+          if (hasFrameParams) {
+            remoteFrameRef.current = msg.frame;
+            if (msg.frame.source === 'manual' && !msg.frame.mouthOnly) {
+              for (const [k, v] of Object.entries(msg.frame.params)) {
+                if (typeof v === 'number') {
+                  manualParamsRef.current[k as ParamId] = v;
+                }
+              }
+              targetParamsRef.current = null;
+            }
           }
         } else if (msg.type === 'tracking:command') {
           if (msg.action === 'start-webcam') {
@@ -536,12 +582,42 @@ export function PetApp() {
         const preset = EXPRESSION_PRESETS.find((e) => e.id === expressionId);
         if (!preset) return;
         targetParamsRef.current = { ...manualParamsRef.current, ...preset.params };
+        const curManifest = manifestRef.current;
+        if (curManifest) {
+          const altPatch: Record<string, boolean> = {};
+          for (const pt of curManifest.parts) {
+            if (pt.id.includes('_alt_')) altPatch[pt.id] = false;
+          }
+          if (preset.partOverrides) {
+            Object.assign(altPatch, preset.partOverrides);
+          }
+          if (Object.keys(altPatch).length > 0) {
+            const pack =
+              findCharacterPack(characterIdRef.current) ?? getCharacterPack(DEFAULT_CHARACTER_ID);
+            const next = resolvePartVisibilityWithRules(
+              partStatesRef.current,
+              altPatch,
+              curManifest,
+              pack.props
+            );
+            partStatesRef.current = next;
+            rendererRef.current?.updatePartState(next);
+          }
+        }
       },
       onProps: (propsPatch) => {
-        const next: PetPartStateMap = { ...partStatesRef.current };
-        for (const [partId, isVisible] of Object.entries(propsPatch)) {
-          next[partId] = { ...(next[partId] ?? { visible: false, opacity: 1 }), visible: isVisible };
+        if (!manifestRef.current) {
+          Object.assign(pendingPartPatchRef.current, propsPatch);
+          return;
         }
+        const pack =
+          findCharacterPack(characterIdRef.current) ?? getCharacterPack(DEFAULT_CHARACTER_ID);
+        const next = resolvePartVisibilityWithRules(
+          partStatesRef.current,
+          propsPatch,
+          manifestRef.current,
+          pack.props
+        );
         partStatesRef.current = next;
         rendererRef.current?.updatePartState(next);
       },
@@ -790,17 +866,47 @@ export function PetApp() {
       const mode = trackingModeRef.current;
       let allowAutoBlink = true;
 
-      // 1. Pet-side MediaPipe webcam face tracking with downward-gaze anti-squint & centering
+      // 1. Pet-side MediaPipe webcam face/hand/pose tracking with downward-gaze anti-squint & centering
       let faceApplied = false;
       if (trackerRef.current.isRunning()) {
-        const { params: tracked, telemetry: tel } = trackerRef.current.step(
-          trackingConfigRef.current,
-          { petEyeCompensation: true }
-        );
-        if (tracked && tel.faceDetected) {
-          allowAutoBlink = false;
-          faceApplied = true;
+        const {
+          params: tracked,
+          telemetry: tel,
+          decision,
+        } = trackerRef.current.step(trackingConfigRef.current, { petEyeCompensation: true });
+        if (tracked && (tel.faceDetected || tel.handDetected || tel.poseDetected)) {
+          if (tel.faceDetected) allowAutoBlink = false;
+          faceApplied = tel.faceDetected;
           Object.assign(working, tracked);
+        }
+        if (decision && manifestRef.current) {
+          const patch: Record<string, boolean> = decision.partPatch ? { ...decision.partPatch } : {};
+          if (decision.expressionId) {
+            const exprPreset = EXPRESSION_PRESETS.find((e) => e.id === decision.expressionId);
+            if (exprPreset) {
+              if (typeof exprPreset.params.ParamEyeStarry === 'number') {
+                working.ParamEyeStarry = exprPreset.params.ParamEyeStarry;
+              }
+              for (const pt of manifestRef.current.parts) {
+                if (pt.id.includes('_alt_')) patch[pt.id] = false;
+              }
+              if (exprPreset.partOverrides) {
+                Object.assign(patch, exprPreset.partOverrides);
+              }
+            }
+          }
+          if (Object.keys(patch).length > 0) {
+            const pack =
+              findCharacterPack(characterIdRef.current) ?? getCharacterPack(DEFAULT_CHARACTER_ID);
+            const next = resolvePartVisibilityWithRules(
+              partStatesRef.current,
+              patch,
+              manifestRef.current,
+              pack.props
+            );
+            partStatesRef.current = next;
+            rendererRef.current?.updatePartState(next);
+          }
         }
         telemetryAccum += dt;
         if (telemetryAccum >= 0.066) {
@@ -888,6 +994,9 @@ export function PetApp() {
             working.ParamMouthPucker = remote.params.ParamMouthPucker;
           }
         } else {
+          if (remote.source === 'mocap') {
+            allowAutoBlink = false;
+          }
           Object.assign(working, remote.params);
         }
       }

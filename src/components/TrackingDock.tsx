@@ -69,7 +69,82 @@ interface TrackingDockProps {
   iphoneConnecting: boolean;
   onToggleIphoneConnect: () => void;
   onCopyObsUrl: () => void;
+  /** Optional quick hat-tip trigger for rigs with an alive detachable hat. */
+  onTriggerHatTip?: () => void;
 }
+
+const MOCAP_UI_LABELS = {
+  'zh-TW': {
+    fullBody: '🧍 全身 720p',
+    halfBody: '💃 半身補腳',
+    autoSwap: '✨ 自動換裝 M1',
+    manualSwap: '🎛️ 手動換裝 M3',
+    handOn: '✋ 手勢開',
+    handOff: '✋ 手勢關',
+    poseOn: '🕺 姿態開',
+    poseOff: '🕺 姿態關',
+    micLock: '🎤 鎖麥中',
+    micFree: '🎤 自由麥',
+    hatTip: '🎩 活體禮帽彈飛 / 脫帽致意',
+    degraded: '降級',
+  },
+  'zh-CN': {
+    fullBody: '🧍 全身 720p',
+    halfBody: '💃 半身补脚',
+    autoSwap: '✨ 自动换装 M1',
+    manualSwap: '🎛️ 手动换装 M3',
+    handOn: '✋ 手势开',
+    handOff: '✋ 手势关',
+    poseOn: '🕺 姿态开',
+    poseOff: '🕺 姿态关',
+    micLock: '🎤 锁麦中',
+    micFree: '🎤 自由麦',
+    hatTip: '🎩 活体礼帽弹飞 / 脱帽致意',
+    degraded: '降级',
+  },
+  en: {
+    fullBody: '🧍 Full 720p',
+    halfBody: '💃 Half-Body',
+    autoSwap: '✨ Auto Swap M1',
+    manualSwap: '🎛️ Manual M3',
+    handOn: '✋ Hands On',
+    handOff: '✋ Hands Off',
+    poseOn: '🕺 Pose On',
+    poseOff: '🕺 Pose Off',
+    micLock: '🎤 Mic Lock',
+    micFree: '🎤 Free Mic',
+    hatTip: '🎩 Alive Hat Pop / Tip',
+    degraded: 'Degraded',
+  },
+  ja: {
+    fullBody: '🧍 全身 720p',
+    halfBody: '💃 半身ステップ',
+    autoSwap: '✨ 自動切替 M1',
+    manualSwap: '🎛️ 手動切替 M3',
+    handOn: '✋ ハンドON',
+    handOff: '✋ ハンドOFF',
+    poseOn: '🕺 ポーズON',
+    poseOff: '🕺 ポーズOFF',
+    micLock: '🎤 マイク固定',
+    micFree: '🎤 自由マイク',
+    hatTip: '🎩 帽子ポップ / 脱帽お辞儀',
+    degraded: '負荷軽減',
+  },
+  ko: {
+    fullBody: '🧍 전신 720p',
+    halfBody: '💃 반신 스텝',
+    autoSwap: '✨ 자동 전환 M1',
+    manualSwap: '🎛️ 수동 전환 M3',
+    handOn: '✋ 손 추적 ON',
+    handOff: '✋ 손 추적 OFF',
+    poseOn: '🕺 포즈 ON',
+    poseOff: '🕺 포즈 OFF',
+    micLock: '🎤 마이크 고정',
+    micFree: '🎤 자유 마이크',
+    hatTip: '🎩 모자 팝 / 인사',
+    degraded: '성능 제한',
+  },
+} as const;
 
 export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
   activeExpressionId,
@@ -104,9 +179,12 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
   iphoneConnecting,
   onToggleIphoneConnect,
   onCopyObsUrl,
+  onTriggerHatTip,
 }) => {
   const { locale, t } = useI18n();
   const extras = useStudioExtras(locale);
+  const mocapText =
+    MOCAP_UI_LABELS[locale as keyof typeof MOCAP_UI_LABELS] ?? MOCAP_UI_LABELS.en;
   const [expressionsOpen, setExpressionsOpen] = useState(true);
   const [trackingOpen, setTrackingOpen] = useState(true);
   const expressionName = t.exprNames[activeExpressionId] ?? activeExpressionId;
@@ -728,6 +806,137 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
             <span className="truncate max-w-full px-0.5">{t.audioLipSync}</span>
           </button>
         </div>
+
+        {/* Full/Half-body Mocap Controls & Mode 1/3 + Mic Lock */}
+        {trackingSource === 'webcam' && (
+          <div
+            className="p-2 rounded-[11px] flex flex-col gap-1.5"
+            style={{
+              background: 'var(--md-sys-color-surface-container)',
+              border: '1px solid var(--md-sys-color-outline-variant)',
+            }}
+          >
+            <div className="grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeTrackingConfig({
+                    poseMode: trackingConfig.poseMode === 'full' ? 'upper' : 'full',
+                  })
+                }
+                className="md3-interactive h-7 rounded-[9px] text-[10.5px] font-semibold cursor-pointer px-1.5 truncate"
+                style={{
+                  background:
+                    trackingConfig.poseMode === 'full'
+                      ? 'var(--md-sys-color-primary-container)'
+                      : 'var(--md-sys-color-secondary-container)',
+                  color:
+                    trackingConfig.poseMode === 'full'
+                      ? 'var(--md-sys-color-on-primary-container)'
+                      : 'var(--md-sys-color-on-secondary-container)',
+                }}
+              >
+                {trackingConfig.poseMode === 'full' ? mocapText.fullBody : mocapText.halfBody}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeTrackingConfig({ autoGestureSwap: !trackingConfig.autoGestureSwap })
+                }
+                className="md3-interactive h-7 rounded-[9px] text-[10.5px] font-semibold cursor-pointer px-1.5 truncate"
+                style={{
+                  background: trackingConfig.autoGestureSwap
+                    ? 'var(--md-sys-color-primary-container)'
+                    : 'var(--md-sys-color-surface-container-high)',
+                  color: trackingConfig.autoGestureSwap
+                    ? 'var(--md-sys-color-on-primary-container)'
+                    : 'var(--md-sys-color-on-surface-variant)',
+                }}
+              >
+                {trackingConfig.autoGestureSwap ? mocapText.autoSwap : mocapText.manualSwap}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1">
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeTrackingConfig({ enableHandTracking: !trackingConfig.enableHandTracking })
+                }
+                className="md3-interactive h-6.5 rounded-[8px] text-[10px] font-medium cursor-pointer"
+                style={{
+                  background: trackingConfig.enableHandTracking
+                    ? 'var(--md-sys-color-secondary-container)'
+                    : 'transparent',
+                  color: 'var(--md-sys-color-on-surface)',
+                  border: '1px solid var(--md-sys-color-outline-variant)',
+                }}
+              >
+                {trackingConfig.enableHandTracking ? mocapText.handOn : mocapText.handOff}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeTrackingConfig({ enablePoseTracking: !trackingConfig.enablePoseTracking })
+                }
+                className="md3-interactive h-6.5 rounded-[8px] text-[10px] font-medium cursor-pointer"
+                style={{
+                  background: trackingConfig.enablePoseTracking
+                    ? 'var(--md-sys-color-secondary-container)'
+                    : 'transparent',
+                  color: 'var(--md-sys-color-on-surface)',
+                  border: '1px solid var(--md-sys-color-outline-variant)',
+                }}
+              >
+                {trackingConfig.enablePoseTracking ? mocapText.poseOn : mocapText.poseOff}
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeTrackingConfig({ micLocked: !trackingConfig.micLocked })}
+                className="md3-interactive h-6.5 rounded-[8px] text-[10px] font-medium cursor-pointer"
+                style={{
+                  background: trackingConfig.micLocked
+                    ? 'var(--md-sys-color-tertiary-container)'
+                    : 'transparent',
+                  color: 'var(--md-sys-color-on-surface)',
+                  border: '1px solid var(--md-sys-color-outline-variant)',
+                }}
+              >
+                {trackingConfig.micLocked ? mocapText.micLock : mocapText.micFree}
+              </button>
+            </div>
+
+            {onTriggerHatTip && (
+              <button
+                type="button"
+                onClick={onTriggerHatTip}
+                className="md3-interactive h-6.5 rounded-[8px] text-[10px] font-medium cursor-pointer"
+                style={{
+                  background: 'var(--md-sys-color-surface-container-high)',
+                  color: 'var(--md-sys-color-on-surface)',
+                  border: '1px solid var(--md-sys-color-outline-variant)',
+                }}
+              >
+                {mocapText.hatTip}
+              </button>
+            )}
+
+            {activeTelemetry && (
+              <div className="flex items-center justify-between gap-1 text-[9.5px] font-mono-num px-0.5 text-[var(--md-sys-color-on-surface-variant)]">
+                <span>
+                  F:{activeTelemetry.faceDetected ? '✓' : '·'} H:{activeTelemetry.handDetected ? '✓' : '·'} P:{activeTelemetry.poseDetected ? '✓' : '·'}
+                </span>
+                <span>
+                  {activeTelemetry.activeGestureLabel
+                    ? activeTelemetry.activeGestureLabel
+                    : activeTelemetry.degradedLevel && activeTelemetry.degradedLevel !== 'none'
+                      ? `${mocapText.degraded}:${activeTelemetry.degradedLevel}`
+                      : `${activeTelemetry.fps}fps`}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
 
         {activeTelemetry && (
           <div

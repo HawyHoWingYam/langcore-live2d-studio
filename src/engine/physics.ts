@@ -79,6 +79,7 @@ export class Live2DPhysicsEngine {
   private bustY = 0;
   private bustVY = 0;
   private prevBodyY = 0;
+  private prevBounceY = 0;
   private prevBreath = 0.5;
 
   private prevAngleX = 0;
@@ -181,6 +182,7 @@ export class Live2DPhysicsEngine {
         this.prevBodyX = out.ParamBodyAngleX;
         this.prevBodyZ = out.ParamBodyAngleZ;
         this.prevBodyY = out.ParamBodyAngleY;
+        this.prevBounceY = out.ParamBodyY ?? 0;
         this.prevBreath = out.ParamBreath;
         this.prevGazeX = out.ParamEyeBallX;
         this.prevGazeY = out.ParamEyeBallY;
@@ -192,6 +194,7 @@ export class Live2DPhysicsEngine {
       const vz = (out.ParamAngleZ - this.prevAngleZ) / dt;
       const vbx = (out.ParamBodyAngleX - this.prevBodyX) / dt;
       const vbz = (out.ParamBodyAngleZ - this.prevBodyZ) / dt;
+      const vBounceY = ((out.ParamBodyY ?? 0) - this.prevBounceY) / dt;
       const vgx = (out.ParamEyeBallX - this.prevGazeX) / dt;
       const vgy = (out.ParamEyeBallY - this.prevGazeY) / dt;
       const vEyeOpen = (avgEyeOpen - this.prevEyeOpen) / dt;
@@ -275,9 +278,14 @@ export class Live2DPhysicsEngine {
       );
       out.ParamAhoge = this.stageScratch[0];
 
-      // Cybernetic Cat Ears / Dafeiyu Head Fins
-      const earImpulse = (-vy * 0.036 + Math.abs(vz) * 0.014) * 20 * config.earBounce + extImpY * 14 * config.earBounce;
-      const earTarget = (out.ParamBreath - 0.5) * 0.14 * config.earBounce + extGravY * 0.16 * config.earBounce;
+      // Cybernetic Cat Ears / Dafeiyu Head Fins / Alive Mascot Top Hat inertia
+      const earImpulse =
+        (-vy * 0.036 + Math.abs(vz) * 0.014 + vBounceY * 0.65) * 20 * config.earBounce +
+        extImpY * 14 * config.earBounce;
+      const earTarget =
+        (out.ParamBreath - 0.5) * 0.14 * config.earBounce +
+        (out.ParamBodyY ?? 0) * 0.24 * config.earBounce +
+        extGravY * 0.16 * config.earBounce;
       this.catEarChain.stepInto(dt, earTarget, earImpulse, kMult, dMult, this.stageScratch);
       out.ParamCatEarBounce = this.stageScratch[0];
 
@@ -352,6 +360,7 @@ export class Live2DPhysicsEngine {
     this.prevBodyX = out.ParamBodyAngleX;
     this.prevBodyZ = out.ParamBodyAngleZ;
     this.prevBodyY = out.ParamBodyAngleY;
+    this.prevBounceY = out.ParamBodyY ?? 0;
     this.prevBreath = out.ParamBreath;
     this.prevGazeX = out.ParamEyeBallX;
     this.prevGazeY = out.ParamEyeBallY;

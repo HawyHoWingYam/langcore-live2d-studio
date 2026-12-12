@@ -34,9 +34,11 @@ export interface PetSyncState {
 }
 
 export interface PetLiveFrame {
-  source: 'speech' | 'manual';
+  source: 'speech' | 'manual' | 'mocap';
   params: Partial<ParamValues>;
   mouthOnly: boolean;
+  /** Optional instantaneous part visibility patch synced alongside live mocap frames. */
+  partVisibility?: Record<string, boolean>;
   ts: number;
 }
 

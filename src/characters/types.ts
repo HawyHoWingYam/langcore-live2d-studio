@@ -52,6 +52,11 @@ export interface CharacterPropSpec {
     readonly en: string;
   };
   readonly keywords: string;
+  /** Optional arm part IDs automatically paired when this prop is enabled. */
+  readonly autoArmL?: string;
+  readonly autoArmR?: string;
+  /** Optional part IDs automatically hidden while this prop is worn (e.g. headband hiding top hat). */
+  readonly hidesParts?: readonly string[];
 }
 
 export interface CharacterRemoteSource {
@@ -89,6 +94,16 @@ export interface RigCapabilities {
   readonly starryEyes: boolean;
   /** Torso layers carry a chest region that the local bust mesh-deform field can drive. */
   readonly bust: boolean;
+  /** Unified neckless mascot body mode with Mochi FFD, wide dance arms & detachable hat. */
+  readonly necklessMascot: boolean;
+  /** Rig includes alternative eye/mouth overlay layers (`eye_*_alt_*` / `mouth_alt_*`). */
+  readonly altExpressions: boolean;
+}
+
+export interface RigVariantGroup {
+  readonly defaultPartId: string;
+  readonly partIds: readonly string[];
+  readonly exclusiveWith?: readonly string[];
 }
 
 /**
@@ -122,5 +137,7 @@ export interface ParsedRigManifest {
   readonly mouthCenter: readonly [number, number];
   readonly parts: Live2DPartMeta[];
   readonly bust: RigBustConfig | null;
+  readonly necklessMascot: boolean;
+  readonly variantGroups?: Readonly<Record<string, RigVariantGroup>>;
   readonly capabilities: RigCapabilities;
 }
