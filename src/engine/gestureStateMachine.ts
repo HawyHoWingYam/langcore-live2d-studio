@@ -263,6 +263,15 @@ export function classifyHandsGesture(
   return null;
 }
 
+export interface ResolvePartVisibilityOptions {
+  /**
+   * Optional mutable set remembering part IDs automatically hidden by props' `hidesParts`.
+   * When supplied, turning a prop OFF only restores a hidden part if it was previously visible
+   * when auto-hidden (preserving parts manually hidden before equipping the prop).
+   */
+  autoHiddenParts?: Set<string>;
+}
+
 /**
  * Pure helper to resolve mutually exclusive variant groups & prop auto-rules (like headband hiding top hat).
  */
@@ -270,7 +279,8 @@ export function resolvePartVisibilityWithRules(
   current: Record<string, { visible: boolean; opacity: number }>,
   patch: Record<string, boolean>,
   manifest: Pick<ParsedRigManifest, 'parts' | 'variantGroups'> | null,
-  propsSpec: readonly CharacterPropSpec[] = []
+  propsSpec: readonly CharacterPropSpec[] = [],
+  options?: ResolvePartVisibilityOptions
 ): Record<string, { visible: boolean; opacity: number }> {
   const next: Record<string, { visible: boolean; opacity: number }> = {};
   for (const [k, v] of Object.entries(current)) {
@@ -281,6 +291,7 @@ export function resolvePartVisibilityWithRules(
     manifest ? manifest.parts.map((p) => p.id) : [...Object.keys(next), ...Object.keys(patch)]
   );
   const groups = manifest?.variantGroups;
+  const autoHiddenParts = options?.autoHiddenParts;
 
   const setVis = (id: string, visible: boolean) => {
     if (!known.has(id)) return;
@@ -288,71 +299,212 @@ export function resolvePartVisibilityWithRules(
     else next[id].visible = visible;
   };
 
+  const findGroupNameForPart = (partId: string): string | null => {
+    if (!groups) return null;
+    for (const [groupName, group] of Object.entries(groups)) {
+      if (group.partIds.includes(partId)) return groupName;
+    }
+    return null;
+  };
+
+  const patchTouchesGroup = (groupName: string): boolean => {
+    const g = groups?.[groupName];
+    if (!g) return false;
+    return g.partIds.some((id) => id in patch);
+  };
+
+  const isExclusivePairedActiveFor = (sideGroupName: string, patchOnly = false): boolean => {
+    if (!groups) return false;
+    for (const group of Object.values(groups)) {
+      if (!group.exclusiveWith?.includes(sideGroupName)) continue;
+      if (
+        group.partIds.some((id) =>
+          patchOnly ? patch[id] === true : Boolean(next[id]?.visible || patch[id] === true)
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const applyVariantEnable = (partId: string) => {
+    if (!groups) return;
+    for (const group of Object.values(groups)) {
+      if (group.partIds.includes(partId)) {
+        for (const sibling of group.partIds) {
+          if (sibling !== partId) setVis(sibling, false);
+        }
+        if (group.exclusiveWith) {
+          for (const otherGroupName of group.exclusiveWith) {
+            const other = groups[otherGroupName];
+            if (!other) continue;
+            for (const otherId of other.partIds) setVis(otherId, false);
+          }
+        }
+      }
+    }
+    // If turning a single-side variant ON, turn off any exclusive paired group
+    // AND ensure the opposite single-side group restores its default part (never leave a 1-armed mascot!).
+    for (const group of Object.values(groups)) {
+      if (!group.exclusiveWith) continue;
+      const collides = group.exclusiveWith.some((gName) => groups[gName]?.partIds.includes(partId));
+      if (collides) {
+        for (const pairedId of group.partIds) setVis(pairedId, false);
+        for (const gName of group.exclusiveWith) {
+          const g = groups[gName];
+          if (!g || g.partIds.includes(partId)) continue;
+          const anyActive = g.partIds.some((id) => next[id]?.visible || patch[id] === true);
+          if (!anyActive && g.defaultPartId && known.has(g.defaultPartId) && patch[g.defaultPartId] !== false) {
+            setVis(g.defaultPartId, true);
+          }
+        }
+      }
+    }
+  };
+
+  // Pass 1: Apply direct visibility changes in `patch` and record transitions
+  const enabledPartIds: string[] = [];
+  const disabledPartIds = new Set<string>();
+  const enabledProps: CharacterPropSpec[] = [];
+  const disabledProps: CharacterPropSpec[] = [];
+
   for (const [partId, visible] of Object.entries(patch)) {
     if (!known.has(partId)) continue;
     const wasVisible = Boolean(current[partId]?.visible);
     setVis(partId, visible);
 
-    // Handle mutually exclusive variant groups when turning a variant ON
-    if (visible && groups) {
-      for (const group of Object.values(groups)) {
-        if (group.partIds.includes(partId)) {
-          for (const sibling of group.partIds) {
-            if (sibling !== partId) setVis(sibling, false);
-          }
-          if (group.exclusiveWith) {
-            for (const otherGroupName of group.exclusiveWith) {
-              const other = groups[otherGroupName];
-              if (!other) continue;
-              for (const otherId of other.partIds) setVis(otherId, false);
-            }
-          }
-        }
-      }
-      // If turning a single arm ON, turn off any exclusive paired both-arms layer
-      // AND ensure the opposite single-arm group restores its default arm (never leave a 1-armed mascot!).
-      for (const group of Object.values(groups)) {
-        if (!group.exclusiveWith) continue;
-        const collides = group.exclusiveWith.some((gName) => groups[gName]?.partIds.includes(partId));
-        if (collides) {
-          for (const pairedId of group.partIds) setVis(pairedId, false);
-          for (const gName of group.exclusiveWith) {
-            const g = groups[gName];
-            if (!g || g.partIds.includes(partId)) continue;
-            const anyActive = g.partIds.some((id) => next[id]?.visible || patch[id] === true);
-            if (!anyActive && g.defaultPartId && known.has(g.defaultPartId)) {
-              setVis(g.defaultPartId, true);
-            }
-          }
-        }
-      }
+    if (visible) {
+      enabledPartIds.push(partId);
+    } else if (wasVisible) {
+      disabledPartIds.add(partId);
     }
 
-    // Handle prop side-effects (autoArmL, autoArmR, hidesParts)
     const prop = propsSpec.find((p) => p.id === partId);
     if (prop) {
       if (visible) {
-        if (prop.autoArmL && known.has(prop.autoArmL)) {
-          const sub = resolvePartVisibilityWithRules(next, { [prop.autoArmL]: true }, manifest, []);
-          Object.assign(next, sub);
+        enabledProps.push(prop);
+      } else if (wasVisible) {
+        disabledProps.push(prop);
+      }
+    }
+  }
+
+  // Pass 2: Apply prop autoArmL/autoArmR for newly enabled props (unless caller explicitly set that side or paired arms)
+  for (const prop of enabledProps) {
+    if (prop.autoArmL && known.has(prop.autoArmL)) {
+      const sideGroup = findGroupNameForPart(prop.autoArmL) ?? 'arm_L';
+      if (!patchTouchesGroup(sideGroup) && !isExclusivePairedActiveFor(sideGroup, true)) {
+        setVis(prop.autoArmL, true);
+        applyVariantEnable(prop.autoArmL);
+      }
+    }
+    if (prop.autoArmR && known.has(prop.autoArmR)) {
+      const sideGroup = findGroupNameForPart(prop.autoArmR) ?? 'arm_R';
+      if (!patchTouchesGroup(sideGroup) && !isExclusivePairedActiveFor(sideGroup, true)) {
+        setVis(prop.autoArmR, true);
+        applyVariantEnable(prop.autoArmR);
+      }
+    }
+  }
+
+  // Pass 3: Apply variant-group mutual exclusivity for all parts explicitly enabled in `patch`
+  for (const partId of enabledPartIds) {
+    applyVariantEnable(partId);
+  }
+
+  // Pass 4: If an active paired variant (e.g. arm_both_*) was directly turned OFF and no paired/single
+  // variants remain active, restore each exclusive side's defaultPartId so the character is never 0-armed!
+  if (groups) {
+    for (const group of Object.values(groups)) {
+      if (!group.exclusiveWith || group.exclusiveWith.length === 0) continue;
+      const turnedOffPaired = group.partIds.some((id) => disabledPartIds.has(id));
+      if (!turnedOffPaired) continue;
+      const anyPairedStillActive = group.partIds.some((id) => next[id]?.visible);
+      if (anyPairedStillActive) continue;
+      for (const gName of group.exclusiveWith) {
+        const g = groups[gName];
+        if (!g) continue;
+        const anySideActive = g.partIds.some((id) => next[id]?.visible);
+        if (!anySideActive && g.defaultPartId && known.has(g.defaultPartId) && patch[g.defaultPartId] !== false) {
+          setVis(g.defaultPartId, true);
+          applyVariantEnable(g.defaultPartId);
         }
-        if (prop.autoArmR && known.has(prop.autoArmR)) {
-          const sub = resolvePartVisibilityWithRules(next, { [prop.autoArmR]: true }, manifest, []);
-          Object.assign(next, sub);
+      }
+    }
+  }
+
+  // Pass 5: When a prop with autoArmR/autoArmL transitions ON -> OFF, restore that side's required arm
+  // (from any other still-visible prop) or default arm, unless caller explicitly set that side or paired arms are active.
+  if (disabledProps.length > 0 && groups) {
+    const sidesToRestore = new Map<'R' | 'L', string>();
+    for (const prop of disabledProps) {
+      if (prop.autoArmR) {
+        sidesToRestore.set('R', findGroupNameForPart(prop.autoArmR) ?? 'arm_R');
+      }
+      if (prop.autoArmL) {
+        sidesToRestore.set('L', findGroupNameForPart(prop.autoArmL) ?? 'arm_L');
+      }
+    }
+
+    for (const [side, sideGroupName] of sidesToRestore) {
+      const armGroup = groups[sideGroupName];
+      if (!armGroup) continue;
+      if (patchTouchesGroup(sideGroupName) || isExclusivePairedActiveFor(sideGroupName, false)) {
+        continue;
+      }
+      const otherReqProp = propsSpec.find((other) => {
+        if (!next[other.id]?.visible) return false;
+        const reqArm = side === 'R' ? other.autoArmR : other.autoArmL;
+        return Boolean(reqArm && known.has(reqArm));
+      });
+      const targetArm = otherReqProp
+        ? (side === 'R' ? otherReqProp.autoArmR! : otherReqProp.autoArmL!)
+        : armGroup.defaultPartId;
+      if (targetArm && known.has(targetArm)) {
+        setVis(targetArm, true);
+        applyVariantEnable(targetArm);
+      }
+    }
+  }
+
+  // Pass 6: Restore hidden parts (e.g. top hat) when a prop with hidesParts transitions ON -> OFF,
+  // preserving manual hide state when `autoHiddenParts` memory is provided.
+  for (const prop of disabledProps) {
+    if (!prop.hidesParts) continue;
+    for (const hiddenId of prop.hidesParts) {
+      const stillHiddenByOther = propsSpec.some(
+        (other) =>
+          other.id !== prop.id &&
+          next[other.id]?.visible &&
+          other.hidesParts?.includes(hiddenId)
+      );
+      if (stillHiddenByOther) continue;
+
+      if (hiddenId in patch) {
+        autoHiddenParts?.delete(hiddenId);
+        continue;
+      }
+
+      if (autoHiddenParts) {
+        if (autoHiddenParts.has(hiddenId)) {
+          autoHiddenParts.delete(hiddenId);
+          setVis(hiddenId, true);
         }
-      } else if (wasVisible && prop.hidesParts) {
-        // Restore hidden parts (e.g. top hat) only when this prop actually transitioned ON -> OFF
-        // and caller didn't explicitly specify that hidden part's state.
-        for (const hiddenId of prop.hidesParts) {
-          if (hiddenId in patch) continue;
-          const stillHiddenByOther = propsSpec.some(
-            (other) =>
-              other.id !== prop.id &&
-              next[other.id]?.visible &&
-              other.hidesParts?.includes(hiddenId)
-          );
-          if (!stillHiddenByOther) setVis(hiddenId, true);
-        }
+      } else {
+        setVis(hiddenId, true);
+      }
+    }
+  }
+
+  // Clear auto-hidden memory for any part explicitly toggled in `patch` when no visible prop hides it
+  if (autoHiddenParts) {
+    for (const partId of Object.keys(patch)) {
+      const hiddenByAnyVisibleProp = propsSpec.some(
+        (p) => next[p.id]?.visible && p.hidesParts?.includes(partId)
+      );
+      if (!hiddenByAnyVisibleProp) {
+        autoHiddenParts.delete(partId);
       }
     }
   }
@@ -361,6 +513,14 @@ export function resolvePartVisibilityWithRules(
   for (const prop of propsSpec) {
     if (!next[prop.id]?.visible || !prop.hidesParts) continue;
     for (const hiddenId of prop.hidesParts) {
+      if (autoHiddenParts && known.has(hiddenId)) {
+        const wasActuallyVisible =
+          patch[hiddenId] !== false &&
+          (Boolean(current[hiddenId]?.visible) || patch[hiddenId] === true);
+        if (wasActuallyVisible) {
+          autoHiddenParts.add(hiddenId);
+        }
+      }
       setVis(hiddenId, false);
     }
   }

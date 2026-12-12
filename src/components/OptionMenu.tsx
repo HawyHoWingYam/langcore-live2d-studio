@@ -59,8 +59,8 @@ export const OptionMenu: React.FC<OptionMenuProps> = ({
         title={title ?? ariaLabel}
         className={
           compact
-            ? 'md3-interactive w-8.5 h-8.5 rounded-full flex items-center justify-center cursor-pointer'
-            : 'md3-interactive flex items-center gap-1.5 h-8.5 px-2.5 rounded-full text-[12px] font-medium cursor-pointer'
+            ? 'md3-interactive w-8.5 h-8.5 rounded-full flex items-center justify-center cursor-pointer shrink-0'
+            : 'md3-interactive flex items-center justify-center gap-1.5 h-8.5 px-2 min-[1720px]:px-2.5 rounded-full text-[12px] font-medium cursor-pointer shrink-0'
         }
         style={{
           background: highlighted || open
@@ -73,7 +73,7 @@ export const OptionMenu: React.FC<OptionMenuProps> = ({
         }}
       >
         {icon}
-        {!compact && label && <span className="hidden min-[1440px]:inline">{label}</span>}
+        {!compact && label && <span className="hidden min-[1720px]:inline">{label}</span>}
       </button>
       {open && (
         <div

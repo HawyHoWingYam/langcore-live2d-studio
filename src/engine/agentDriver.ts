@@ -422,8 +422,9 @@ export class AgentDriverEngine {
   }
 
   private applyStateCommand(requestId: string, payload: AgentStateRequest): void {
-    if (payload.characterId) {
-      this.hooks.onCharacter?.(payload.characterId);
+    const nextCharId = payload.characterId ?? payload.character;
+    if (nextCharId) {
+      this.hooks.onCharacter?.(nextCharId);
     }
     if (payload.expression) {
       this.hooks.onExpression?.(payload.expression);
@@ -478,8 +479,9 @@ export class AgentDriverEngine {
     const { requestId, payload, allowAudio, allowRecord } = queued;
 
     // Apply declarative character, expression and prop updates immediately
-    if (payload.characterId) {
-      this.hooks.onCharacter?.(payload.characterId);
+    const nextCharId = payload.characterId ?? payload.character;
+    if (nextCharId) {
+      this.hooks.onCharacter?.(nextCharId);
     }
     if (payload.expression) {
       this.hooks.onExpression?.(payload.expression);

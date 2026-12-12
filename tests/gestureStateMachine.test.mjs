@@ -6,6 +6,13 @@ import {
   isKoreanFingerHeart,
   resolvePartVisibilityWithRules,
 } from '../src/engine/gestureStateMachine.ts';
+import { FullBodyMocapTracker } from '../src/engine/fullBodyMocap.ts';
+import { MultiPendulumChain } from '../src/engine/bezierWarp.ts';
+import {
+  createDefaultTrackingConfig,
+  EXPRESSION_PRESETS,
+  resolveExpressionParams,
+} from '../src/types/live2d.ts';
 
 function makeHandLandmarks(overrides = {}) {
   const lm = Array.from({ length: 21 }, () => ({ x: 0.5, y: 0.55, z: 0 }));
@@ -203,4 +210,354 @@ test('resolvePartVisibilityWithRules enforces mutually exclusive arm slots and h
     propsSpec
   );
   assert.equal(s4.headdress_top_hat.visible, false);
+});
+
+test('P1-6: toggling autoArmR/autoArmL prop OFF restores default arm unless another prop, patch, or paired arm overrides', () => {
+  const manifest = {
+    parts: [
+      { id: 'arm_R' },
+      { id: 'arm_R_cheer' },
+      { id: 'arm_R_chopsticks' },
+      { id: 'arm_R_thumbsup' },
+      { id: 'arm_L' },
+      { id: 'arm_L_cheer' },
+      { id: 'arm_both_onigiri' },
+      { id: 'prop_feast_bowl_plain' },
+      { id: 'prop_glowstick_R' },
+      { id: 'prop_glowstick_L' },
+    ],
+    variantGroups: {
+      arm_R: {
+        defaultPartId: 'arm_R',
+        partIds: ['arm_R', 'arm_R_cheer', 'arm_R_chopsticks', 'arm_R_thumbsup'],
+      },
+      arm_L: {
+        defaultPartId: 'arm_L',
+        partIds: ['arm_L', 'arm_L_cheer'],
+      },
+      arm_both: {
+        defaultPartId: '',
+        exclusiveWith: ['arm_R', 'arm_L'],
+        partIds: ['arm_both_onigiri'],
+      },
+    },
+  };
+  const propsSpec = [
+    {
+      id: 'prop_feast_bowl_plain',
+      icon: '🍚',
+      attach: 'hand_L',
+      label: { 'zh-CN': '吃饭端碗', en: 'Eating Rice Bowl' },
+      keywords: '',
+      autoArmL: 'arm_L',
+      autoArmR: 'arm_R_chopsticks',
+    },
+    {
+      id: 'prop_glowstick_R',
+      icon: '🔴',
+      attach: 'hand_R',
+      label: { 'zh-CN': '右手应援棒', en: 'Right Lightstick' },
+      keywords: '',
+      autoArmR: 'arm_R_cheer',
+    },
+    {
+      id: 'prop_glowstick_L',
+      icon: '🟡',
+      attach: 'hand_L',
+      label: { 'zh-CN': '左手应援棒', en: 'Left Lightstick' },
+      keywords: '',
+      autoArmL: 'arm_L_cheer',
+    },
+  ];
+  const base = {
+    arm_R: { visible: true, opacity: 1 },
+    arm_R_cheer: { visible: false, opacity: 1 },
+    arm_R_chopsticks: { visible: false, opacity: 1 },
+    arm_R_thumbsup: { visible: false, opacity: 1 },
+    arm_L: { visible: true, opacity: 1 },
+    arm_L_cheer: { visible: false, opacity: 1 },
+    arm_both_onigiri: { visible: false, opacity: 1 },
+    prop_feast_bowl_plain: { visible: false, opacity: 1 },
+    prop_glowstick_R: { visible: false, opacity: 1 },
+    prop_glowstick_L: { visible: false, opacity: 1 },
+  };
+
+  // Basic ON -> OFF restores default arm_R (mic) and hides chopsticks
+  const bowlOn = resolvePartVisibilityWithRules(base, { prop_feast_bowl_plain: true }, manifest, propsSpec);
+  assert.equal(bowlOn.prop_feast_bowl_plain.visible, true);
+  assert.equal(bowlOn.arm_R_chopsticks.visible, true);
+  assert.equal(bowlOn.arm_R.visible, false);
+
+  const bowlOff = resolvePartVisibilityWithRules(bowlOn, { prop_feast_bowl_plain: false }, manifest, propsSpec);
+  assert.equal(bowlOff.prop_feast_bowl_plain.visible, false);
+  assert.equal(bowlOff.arm_R_chopsticks.visible, false);
+  assert.equal(bowlOff.arm_R.visible, true);
+  assert.equal(bowlOff.arm_L.visible, true);
+
+  // Exception (a): another still-visible prop requires autoArmR -> keep/apply that prop's required arm
+  const withGlowR = resolvePartVisibilityWithRules(base, { prop_glowstick_R: true }, manifest, propsSpec);
+  const bothOn = resolvePartVisibilityWithRules(withGlowR, { prop_feast_bowl_plain: true }, manifest, propsSpec);
+  assert.equal(bothOn.arm_R_chopsticks.visible, true);
+  const bowlOffKeepGlow = resolvePartVisibilityWithRules(bothOn, { prop_feast_bowl_plain: false }, manifest, propsSpec);
+  assert.equal(bowlOffKeepGlow.arm_R_chopsticks.visible, false);
+  assert.equal(bowlOffKeepGlow.arm_R_cheer.visible, true);
+  assert.equal(bowlOffKeepGlow.arm_R.visible, false);
+
+  // Exception (b1): same patch explicitly sets another arm on that side
+  const bowlOffExplicitArm = resolvePartVisibilityWithRules(
+    bowlOn,
+    { prop_feast_bowl_plain: false, arm_R_thumbsup: true },
+    manifest,
+    propsSpec
+  );
+  assert.equal(bowlOffExplicitArm.arm_R_thumbsup.visible, true);
+  assert.equal(bowlOffExplicitArm.arm_R.visible, false);
+
+  // Exception (b2): same patch enables an arm_both_* paired arm
+  const bowlOffEnablePaired = resolvePartVisibilityWithRules(
+    bowlOn,
+    { prop_feast_bowl_plain: false, arm_both_onigiri: true },
+    manifest,
+    propsSpec
+  );
+  assert.equal(bowlOffEnablePaired.arm_both_onigiri.visible, true);
+  assert.equal(bowlOffEnablePaired.arm_R.visible, false);
+  assert.equal(bowlOffEnablePaired.arm_L.visible, false);
+
+  // Exception (c): an arm_both_* paired arm is already active
+  const bowlWithPaired = resolvePartVisibilityWithRules(bowlOn, { arm_both_onigiri: true }, manifest, propsSpec);
+  assert.equal(bowlWithPaired.arm_both_onigiri.visible, true);
+  assert.equal(bowlWithPaired.prop_feast_bowl_plain.visible, true);
+  const bowlOffWhilePaired = resolvePartVisibilityWithRules(
+    bowlWithPaired,
+    { prop_feast_bowl_plain: false },
+    manifest,
+    propsSpec
+  );
+  assert.equal(bowlOffWhilePaired.arm_both_onigiri.visible, true);
+  assert.equal(bowlOffWhilePaired.arm_R.visible, false);
+  assert.equal(bowlOffWhilePaired.arm_L.visible, false);
+});
+
+test('P1-7: directly turning off an active arm_both_* part restores both default single arms (never 0-armed)', () => {
+  const manifest = {
+    parts: [
+      { id: 'arm_R' },
+      { id: 'arm_R_cheer' },
+      { id: 'arm_L' },
+      { id: 'arm_L_cheer' },
+      { id: 'arm_both_onigiri' },
+      { id: 'arm_both_heart' },
+    ],
+    variantGroups: {
+      arm_R: { defaultPartId: 'arm_R', partIds: ['arm_R', 'arm_R_cheer'] },
+      arm_L: { defaultPartId: 'arm_L', partIds: ['arm_L', 'arm_L_cheer'] },
+      arm_both: {
+        defaultPartId: '',
+        exclusiveWith: ['arm_R', 'arm_L'],
+        partIds: ['arm_both_onigiri', 'arm_both_heart'],
+      },
+    },
+  };
+  const base = {
+    arm_R: { visible: true, opacity: 1 },
+    arm_R_cheer: { visible: false, opacity: 1 },
+    arm_L: { visible: true, opacity: 1 },
+    arm_L_cheer: { visible: false, opacity: 1 },
+    arm_both_onigiri: { visible: false, opacity: 1 },
+    arm_both_heart: { visible: false, opacity: 1 },
+  };
+
+  const pairedOn = resolvePartVisibilityWithRules(base, { arm_both_onigiri: true }, manifest, []);
+  assert.equal(pairedOn.arm_both_onigiri.visible, true);
+  assert.equal(pairedOn.arm_R.visible, false);
+  assert.equal(pairedOn.arm_L.visible, false);
+
+  const pairedOff = resolvePartVisibilityWithRules(pairedOn, { arm_both_onigiri: false }, manifest, []);
+  assert.equal(pairedOff.arm_both_onigiri.visible, false);
+  assert.equal(pairedOff.arm_R.visible, true);
+  assert.equal(pairedOff.arm_L.visible, true);
+
+  // Turning off one arm_both_* while enabling another keeps the new paired arm active without restoring single arms
+  const swappedPaired = resolvePartVisibilityWithRules(
+    pairedOn,
+    { arm_both_onigiri: false, arm_both_heart: true },
+    manifest,
+    []
+  );
+  assert.equal(swappedPaired.arm_both_onigiri.visible, false);
+  assert.equal(swappedPaired.arm_both_heart.visible, true);
+  assert.equal(swappedPaired.arm_R.visible, false);
+  assert.equal(swappedPaired.arm_L.visible, false);
+});
+
+test('P2-1: autoHiddenParts preserves manually hidden hat across headband ON/OFF while restoring visible hat', () => {
+  const manifest = {
+    parts: [{ id: 'headdress_top_hat' }, { id: 'prop_headband_ganbatte' }],
+    variantGroups: {},
+  };
+  const propsSpec = [
+    {
+      id: 'prop_headband_ganbatte',
+      icon: '🎌',
+      attach: 'head',
+      label: { 'zh-CN': '头带', en: 'Headband' },
+      keywords: '',
+      hidesParts: ['headdress_top_hat'],
+    },
+  ];
+  const base = {
+    headdress_top_hat: { visible: true, opacity: 1 },
+    prop_headband_ganbatte: { visible: false, opacity: 1 },
+  };
+
+  // Case A: Hat starts visible -> headband ON hides it -> headband OFF restores it
+  const memA = new Set();
+  const a1 = resolvePartVisibilityWithRules(base, { prop_headband_ganbatte: true }, manifest, propsSpec, {
+    autoHiddenParts: memA,
+  });
+  assert.equal(a1.headdress_top_hat.visible, false);
+  assert.equal(memA.has('headdress_top_hat'), true);
+  const a2 = resolvePartVisibilityWithRules(a1, { prop_headband_ganbatte: false }, manifest, propsSpec, {
+    autoHiddenParts: memA,
+  });
+  assert.equal(a2.headdress_top_hat.visible, true);
+  assert.equal(memA.has('headdress_top_hat'), false);
+
+  // Case B: Hat manually hidden BEFORE headband ON -> headband OFF keeps hat hidden
+  const memB = new Set();
+  const b0 = resolvePartVisibilityWithRules(base, { headdress_top_hat: false }, manifest, propsSpec, {
+    autoHiddenParts: memB,
+  });
+  assert.equal(b0.headdress_top_hat.visible, false);
+  const b1 = resolvePartVisibilityWithRules(b0, { prop_headband_ganbatte: true }, manifest, propsSpec, {
+    autoHiddenParts: memB,
+  });
+  assert.equal(b1.headdress_top_hat.visible, false);
+  assert.equal(memB.has('headdress_top_hat'), false);
+  const b2 = resolvePartVisibilityWithRules(b1, { prop_headband_ganbatte: false }, manifest, propsSpec, {
+    autoHiddenParts: memB,
+  });
+  assert.equal(b2.headdress_top_hat.visible, false);
+});
+
+test('P2-2: mutually exclusive eye_L_alt / eye_R_alt / mouth_alt variant groups prevent overlapping alt layers', () => {
+  const manifest = {
+    parts: [
+      { id: 'eye_L_alt_surprised' },
+      { id: 'eye_L_alt_heart' },
+      { id: 'eye_R_alt_surprised' },
+      { id: 'eye_R_alt_heart' },
+      { id: 'mouth_alt_cry_wavy' },
+      { id: 'mouth_alt_feast_drool' },
+    ],
+    variantGroups: {
+      eye_L_alt: { defaultPartId: '', partIds: ['eye_L_alt_surprised', 'eye_L_alt_heart'] },
+      eye_R_alt: { defaultPartId: '', partIds: ['eye_R_alt_surprised', 'eye_R_alt_heart'] },
+      mouth_alt: { defaultPartId: '', partIds: ['mouth_alt_cry_wavy', 'mouth_alt_feast_drool'] },
+    },
+  };
+  const base = {
+    eye_L_alt_surprised: { visible: true, opacity: 1 },
+    eye_L_alt_heart: { visible: false, opacity: 1 },
+    eye_R_alt_surprised: { visible: true, opacity: 1 },
+    eye_R_alt_heart: { visible: false, opacity: 1 },
+    mouth_alt_cry_wavy: { visible: true, opacity: 1 },
+    mouth_alt_feast_drool: { visible: false, opacity: 1 },
+  };
+
+  const next = resolvePartVisibilityWithRules(
+    base,
+    { eye_L_alt_heart: true, eye_R_alt_heart: true, mouth_alt_feast_drool: true },
+    manifest,
+    []
+  );
+  assert.equal(next.eye_L_alt_surprised.visible, false);
+  assert.equal(next.eye_L_alt_heart.visible, true);
+  assert.equal(next.eye_R_alt_surprised.visible, false);
+  assert.equal(next.eye_R_alt_heart.visible, true);
+  assert.equal(next.mouth_alt_cry_wavy.visible, false);
+  assert.equal(next.mouth_alt_feast_drool.visible, true);
+});
+
+test('P2-4: FullBodyMocapTracker FPS watchdog degrades under <0.5fps stalls instead of resetting', () => {
+  const tracker = new FullBodyMocapTracker();
+  const cfg = createDefaultTrackingConfig({
+    enableHandTracking: true,
+    enablePoseTracking: true,
+  });
+
+  // Inject lightweight mock video & MediaPipe detectForVideo stubs with a controlled clock
+  const origPerfNow = performance.now.bind(performance);
+  let fakeNow = 1000;
+  performance.now = () => fakeNow;
+
+  try {
+    const fakeVideo = { readyState: 2, currentTime: 0, videoWidth: 640, videoHeight: 480 };
+    tracker.running = true;
+    tracker.video = fakeVideo;
+    tracker.faceLandmarker = { detectForVideo: () => ({ faceLandmarks: [], faceBlendshapes: [], facialTransformationMatrixes: [] }) };
+    tracker.gestureRecognizer = { recognizeForVideo: () => ({ landmarks: [], gestures: [], handednesses: [] }) };
+    tracker.poseLandmarker = { detectForVideo: () => ({ landmarks: [] }) };
+    tracker.fpsTimestamp = fakeNow;
+    tracker.lastStepMs = fakeNow;
+    tracker.lastVideoTime = -1;
+
+    const stepAt = (ms, videoSec) => {
+      fakeNow = ms;
+      fakeVideo.currentTime = videoSec;
+      return tracker.step(cfg);
+    };
+
+    // Simulate severe 3100ms stalls (~0.32 fps -> Math.round(rawFps) === 0!)
+    const r1 = stepAt(4100, 1);
+    assert.equal(r1.telemetry.fps, 0);
+    assert.equal(r1.telemetry.degradedLevel, 'none');
+
+    // Second 3100ms stall exceeds 3000ms low-FPS window -> must step down to pose_off (NOT reset!)
+    const r2 = stepAt(7200, 2);
+    assert.equal(r2.telemetry.fps, 0);
+    assert.equal(r2.telemetry.degradedLevel, 'pose_off');
+
+    const r3 = stepAt(10300, 3);
+    assert.equal(r3.telemetry.degradedLevel, 'hand_throttled');
+
+    const r4 = stepAt(13400, 4);
+    assert.equal(r4.telemetry.degradedLevel, 'face_only');
+  } finally {
+    performance.now = origPerfNow;
+  }
+});
+
+test('P1-3 & P2-9: resolveExpressionParams resets hat params and MultiPendulumChain clamps strictly to [-1.2, 1.2]', () => {
+  const shocked = EXPRESSION_PRESETS.find((e) => e.id === 'shocked');
+  const neutral = EXPRESSION_PRESETS.find((e) => e.id === 'default');
+  const happy = EXPRESSION_PRESETS.find((e) => e.id === 'happy');
+  assert.ok(shocked && neutral && happy);
+
+  assert.equal(neutral.params.ParamHatLift, 0);
+  assert.equal(neutral.params.ParamHatTilt, 0);
+  assert.equal(neutral.params.ParamHatOffsetX, 0);
+
+  const shockedResolved = resolveExpressionParams(shocked);
+  assert.equal(shockedResolved.ParamHatLift, 0.68);
+  assert.equal(shockedResolved.ParamHatTilt, 0.42);
+  assert.equal(shockedResolved.ParamHatOffsetX, 0);
+
+  const happyResolved = resolveExpressionParams(happy);
+  assert.equal(happyResolved.ParamHatLift, 0);
+  assert.equal(happyResolved.ParamHatTilt, 0);
+  assert.equal(happyResolved.ParamHatOffsetX, 0);
+
+  // Stress MultiPendulumChain with extreme impulse to verify strict [-1.2, 1.2] clamp
+  const chain = new MultiPendulumChain([
+    { length: 0.65, reaction: 1.5, damping: 2.0, stiffness: 80, scale: 1.2 },
+  ]);
+  const out = new Float64Array(1);
+  for (let i = 0; i < 200; i++) {
+    chain.stepInto(0.016, 1.2, 500, 1, 1, out);
+    assert.ok(out[0] >= -1.2 && out[0] <= 1.2, `Expected out[0] in [-1.2, 1.2], got ${out[0]}`);
+  }
+  const outputs = chain.getOutputs();
+  assert.ok(outputs[0] >= -1.2 && outputs[0] <= 1.2);
 });

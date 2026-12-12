@@ -62,23 +62,29 @@
         "arm_both_onigiri"
       ]
     },
-    "eye_mode": {
-      "defaultPartId": "normal",
+    "eye_R_alt": {
+      "defaultPartId": "",
       "partIds": [
-        "normal",
-        "starry",
-        "surprised",
-        "cry",
-        "heart",
-        "money"
+        "eye_R_alt_surprised",
+        "eye_R_alt_cry",
+        "eye_R_alt_heart",
+        "eye_R_alt_money"
       ]
     },
-    "mouth_mode": {
-      "defaultPartId": "normal",
+    "eye_L_alt": {
+      "defaultPartId": "",
       "partIds": [
-        "normal",
-        "cry_wavy",
-        "feast_drool"
+        "eye_L_alt_surprised",
+        "eye_L_alt_cry",
+        "eye_L_alt_heart",
+        "eye_L_alt_money"
+      ]
+    },
+    "mouth_alt": {
+      "defaultPartId": "",
+      "partIds": [
+        "mouth_alt_cry_wavy",
+        "mouth_alt_feast_drool"
       ]
     }
   },

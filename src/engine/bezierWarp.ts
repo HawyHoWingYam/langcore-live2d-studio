@@ -173,7 +173,7 @@ export class MultiPendulumChain {
     rootImpulse: number,
     stiffnessMult = 1,
     dampingMult = 1,
-    out: Float32Array | number[]
+    out: Float32Array | Float64Array | number[]
   ): void {
     let parentAccel = rootImpulse;
     let parentAngle = targetAngle;
@@ -206,12 +206,12 @@ export class MultiPendulumChain {
       parentAccel = parentAccel * 0.45 + segVel * 0.95;
       parentAngle = st.angle * 0.85 + targetAngle * 0.15;
 
-      out[i] = Math.max(-1.25, Math.min(1.25, st.angle * cfg.scale));
+      out[i] = Math.max(-1.2, Math.min(1.2, st.angle * cfg.scale));
     }
   }
 
   public getOutputs(): number[] {
-    return this.nodes.map((n, i) => Math.max(-1.25, Math.min(1.25, n.angle * this.configs[i].scale)));
+    return this.nodes.map((n, i) => Math.max(-1.2, Math.min(1.2, n.angle * this.configs[i].scale)));
   }
 }
 

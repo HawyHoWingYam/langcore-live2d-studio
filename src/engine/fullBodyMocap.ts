@@ -9,8 +9,8 @@ import type {
   ParamValues,
   TrackingTelemetry,
 } from '../types/live2d';
-import { OneEuroFilter } from './bezierWarp';
-import { computeEyeAndGazeParams } from './petFaceCompensation';
+import { OneEuroFilter } from './bezierWarp.ts';
+import { computeEyeAndGazeParams } from './petFaceCompensation.ts';
 import {
   GestureStateMachine,
   type FaceCueObservation,
@@ -18,7 +18,7 @@ import {
   type HandObservation,
   type PoseObservation,
   type Vec3Landmark,
-} from './gestureStateMachine';
+} from './gestureStateMachine.ts';
 
 const WASM_LOCAL = './mediapipe/wasm';
 const FACE_MODEL_LOCAL = './mediapipe/face_landmarker.task';
@@ -423,12 +423,14 @@ export class FullBodyMocapTracker {
     this.frameCounter++;
     this.totalFrames++;
     if (now - this.fpsTimestamp >= 1000) {
-      this.currentFps = Math.round((this.frameCounter * 1000) / (now - this.fpsTimestamp));
+      const elapsed = now - this.fpsTimestamp;
+      const rawFps = (this.frameCounter * 1000) / elapsed;
+      this.currentFps = Math.round(rawFps);
       this.frameCounter = 0;
       this.fpsTimestamp = now;
 
-      // FPS Watchdog: if < 24fps for 3+ consecutive seconds, gracefully step down heavy tasks
-      if (this.currentFps > 0 && this.currentFps < 24) {
+      // FPS Watchdog: if < 24fps (including severe <0.5fps stalls) for 3+ consecutive seconds, gracefully step down heavy tasks
+      if (rawFps < 24) {
         if (this.lowFpsSinceMs === 0) this.lowFpsSinceMs = now;
         if (now - this.lowFpsSinceMs >= 3000) {
           this.lowFpsSinceMs = now;

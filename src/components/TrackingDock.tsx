@@ -202,11 +202,15 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
   return (
     <aside
       data-tour="dock"
-      className="fixed top-[76px] bottom-[76px] left-3 z-20 w-[264px] max-w-[calc(100vw-1.5rem)] flex flex-col gap-2.5 pointer-events-none"
+      className="fixed top-[76px] bottom-[76px] left-3 z-20 w-[264px] max-w-[calc(100vw-1.5rem)] flex flex-col gap-2.5 min-h-0 pointer-events-none"
     >
       {expressionsOpen ? (
-      <section className="pointer-events-auto rounded-[20px] hig-material p-3 flex flex-col gap-2.5">
-        <div className="flex items-center gap-1.5">
+      <section
+        className={`pointer-events-auto rounded-[20px] hig-material p-3 flex flex-col gap-2.5 min-h-0 overflow-hidden ${
+          trackingOpen ? 'max-h-[40%] shrink-0' : 'flex-1'
+        }`}
+      >
+        <div className="flex items-center gap-1.5 shrink-0">
           <Smile className="w-3.5 h-3.5 text-[var(--md-sys-color-primary)]" />
           <h2 className="text-[12.5px] font-semibold tracking-[-0.01em] flex-1">{t.expressions}</h2>
           <button
@@ -221,7 +225,8 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="flex-1 min-h-0 overflow-y-auto studio-scroll flex flex-col gap-2.5 pr-0.5">
+        <div className="grid grid-cols-2 gap-1.5 shrink-0">
           {EXPRESSION_PRESETS.map((preset) => {
             const active = activeExpressionId === preset.id;
             return (
@@ -384,6 +389,7 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
             </div>
           );
         })()}
+        </div>
       </section>
       ) : (
         <button
@@ -411,7 +417,7 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
         }
       >
         {trackingOpen ? (
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-1.5 min-w-0">
               <Video className="w-3.5 h-3.5 text-[var(--md-sys-color-primary)] shrink-0" />
               <h2 className="text-[12.5px] font-semibold tracking-[-0.01em] truncate">{t.tracking}</h2>
@@ -520,7 +526,7 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
           aria-hidden={!showCameraViewport}
           className={
             showCameraViewport
-              ? 'relative w-full aspect-[16/10] rounded-[13px] overflow-hidden shrink-0'
+              ? 'relative w-full aspect-[16/9] rounded-[13px] overflow-hidden shrink-0'
               : 'pointer-events-none absolute top-2 left-4 w-px h-px overflow-hidden opacity-[0.001]'
           }
           style={
@@ -732,7 +738,7 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
         )}
 
         {/* 4-Button Utility Row: Privacy / Calibrate / Mirror / Audio */}
-        <div className="grid grid-cols-4 gap-1">
+        <div className="grid grid-cols-4 gap-1 shrink-0">
           <button
             type="button"
             aria-pressed={trackingConfig.privacyMode}
@@ -810,7 +816,7 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
         {/* Full/Half-body Mocap Controls & Mode 1/3 + Mic Lock */}
         {trackingSource === 'webcam' && (
           <div
-            className="p-2 rounded-[11px] flex flex-col gap-1.5"
+            className="p-2 rounded-[11px] flex flex-col gap-1.5 shrink-0"
             style={{
               background: 'var(--md-sys-color-surface-container)',
               border: '1px solid var(--md-sys-color-outline-variant)',
@@ -940,7 +946,7 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
 
         {activeTelemetry && (
           <div
-            className="grid grid-cols-3 gap-1 p-1.5 rounded-[11px] text-center"
+            className="grid grid-cols-3 gap-1 p-1.5 rounded-[11px] text-center shrink-0"
             style={{ background: 'var(--md-sys-color-surface-container)' }}
           >
             <div>
@@ -965,7 +971,7 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
         )}
 
         <div
-          className="pt-1.5 border-t flex flex-col gap-0.5"
+          className="pt-1.5 border-t flex flex-col gap-0.5 shrink-0"
           style={{ borderColor: 'var(--hig-separator)' }}
         >
           <div className="flex items-center justify-between mb-0.5">

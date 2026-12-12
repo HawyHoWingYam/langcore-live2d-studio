@@ -432,6 +432,9 @@ export const EXPRESSION_PRESETS: ExpressionPreset[] = [
       ParamMouthX: 0,
       ParamCheekPuff: 0,
       ParamCheek: 0.22,
+      ParamHatLift: 0,
+      ParamHatTilt: 0,
+      ParamHatOffsetX: 0,
       ParamCatEarGlow: 0.9,
     },
   },
@@ -822,3 +825,18 @@ export const EXPRESSION_PRESETS: ExpressionPreset[] = [
     },
   },
 ];
+
+/**
+ * Resolve full target parameters for an expression preset, ensuring detachable-hat
+ * accent overrides (`ParamHatLift`, `ParamHatTilt`, `ParamHatOffsetX`) always reset
+ * back to `0` when switching away from an expression like `shocked` unless explicitly
+ * specified by the newly selected preset.
+ */
+export function resolveExpressionParams(preset: ExpressionPreset): Partial<ParamValues> {
+  return {
+    ParamHatLift: 0,
+    ParamHatTilt: 0,
+    ParamHatOffsetX: 0,
+    ...preset.params,
+  };
+}

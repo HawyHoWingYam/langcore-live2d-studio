@@ -4,6 +4,7 @@ import {
   createDefaultTrackingConfig,
   EXPRESSION_PRESETS,
   mergeTrackingConfig,
+  resolveExpressionParams,
   type FaceTrackingConfig,
   type ParamId,
   type ParamValues,
@@ -87,7 +88,8 @@ function lerp(a: number, b: number, t: number): number {
 }
 
 function getInitialCharacterId(): string {
-  const param = new URLSearchParams(window.location.search).get('character');
+  const sp = new URLSearchParams(window.location.search);
+  const param = sp.get('character') ?? sp.get('char');
   const matched = findCharacterPack(param ?? undefined);
   return matched?.id ?? DEFAULT_CHARACTER_ID;
 }
@@ -147,6 +149,7 @@ export function PetApp() {
   const trackerRef = useRef<FullBodyMocapTracker>(new FullBodyMocapTracker());
   const manifestRef = useRef<import('./types/live2d').RigManifest | null>(null);
   const pendingPartPatchRef = useRef<Record<string, boolean>>({});
+  const autoHiddenPartsRef = useRef<Set<string>>(new Set());
   const loadedPackIdRef = useRef<string | null>(null);
   const audioRef = useRef<AudioLipSyncAnalyzer>(new AudioLipSyncAnalyzer());
   const socketRef = useRef<PetBridgeSocket | null>(null);
@@ -397,6 +400,9 @@ export function PetApp() {
           initialParts[p.id] = { visible: p.visible, opacity: p.opacity };
         }
         const carryPrev = loadedPackIdRef.current === pack.id ? partStatesRef.current : {};
+        if (loadedPackIdRef.current !== pack.id) {
+          autoHiddenPartsRef.current.clear();
+        }
         for (const [k, v] of Object.entries(carryPrev)) {
           if (initialParts[k]) initialParts[k] = { ...v };
         }
@@ -405,7 +411,9 @@ export function PetApp() {
         if (Object.keys(pendingPartPatchRef.current).length > 0) {
           const queued = pendingPartPatchRef.current;
           pendingPartPatchRef.current = {};
-          resolvedParts = resolvePartVisibilityWithRules(initialParts, queued, data, pack.props);
+          resolvedParts = resolvePartVisibilityWithRules(initialParts, queued, data, pack.props, {
+            autoHiddenParts: autoHiddenPartsRef.current,
+          });
         }
         partStatesRef.current = resolvedParts;
         physicsRef.current.reset();
@@ -500,7 +508,8 @@ export function PetApp() {
                 partStatesRef.current,
                 msg.frame.partVisibility,
                 manifestRef.current,
-                pack.props
+                pack.props,
+                { autoHiddenParts: autoHiddenPartsRef.current }
               );
               partStatesRef.current = next;
               rendererRef.current?.updatePartState(next);
@@ -581,7 +590,8 @@ export function PetApp() {
       onExpression: (expressionId) => {
         const preset = EXPRESSION_PRESETS.find((e) => e.id === expressionId);
         if (!preset) return;
-        targetParamsRef.current = { ...manualParamsRef.current, ...preset.params };
+        const resolvedParams = resolveExpressionParams(preset);
+        targetParamsRef.current = { ...manualParamsRef.current, ...resolvedParams };
         const curManifest = manifestRef.current;
         if (curManifest) {
           const altPatch: Record<string, boolean> = {};
@@ -598,7 +608,8 @@ export function PetApp() {
               partStatesRef.current,
               altPatch,
               curManifest,
-              pack.props
+              pack.props,
+              { autoHiddenParts: autoHiddenPartsRef.current }
             );
             partStatesRef.current = next;
             rendererRef.current?.updatePartState(next);
@@ -616,7 +627,8 @@ export function PetApp() {
           partStatesRef.current,
           propsPatch,
           manifestRef.current,
-          pack.props
+          pack.props,
+          { autoHiddenParts: autoHiddenPartsRef.current }
         );
         partStatesRef.current = next;
         rendererRef.current?.updatePartState(next);
@@ -902,7 +914,8 @@ export function PetApp() {
               partStatesRef.current,
               patch,
               manifestRef.current,
-              pack.props
+              pack.props,
+              { autoHiddenParts: autoHiddenPartsRef.current }
             );
             partStatesRef.current = next;
             rendererRef.current?.updatePartState(next);

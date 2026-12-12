@@ -95,7 +95,7 @@ export class Live2DPhysicsEngine {
   private elapsed = 0;
   private blinkTimer = 2.4;
   private blinkPhase = -1;
-  private stageScratch = new Float32Array(4);
+  private stageScratch = new Float64Array(4);
   private outParams: ParamValues = createDefaultParams();
 
   public reset(): void {

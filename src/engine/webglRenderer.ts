@@ -1088,7 +1088,9 @@ export class Live2DWebGLRenderer {
     this.browParts = entry.browParts;
     this.anchors = entry.anchors;
     this.hasVisibleAnimatedProp = entry.parts.some(
-      (p) => p.meta.visible && (p.role === PartRole.PROP_FLOAT || p.role === PartRole.PROP_HAND)
+      (p) =>
+        p.meta.visible &&
+        (p.role === PartRole.PROP_FLOAT || p.role === PartRole.PROP_HAND || p.role === PartRole.EYE_ALT)
     );
     this.lastParamsValid = false;
     this.resetGlStateCache();
@@ -2191,7 +2193,7 @@ export class Live2DWebGLRenderer {
           if (this.fNeckless) {
             const poseTag = part.meta.poseTag;
             if (poseTag === 'mic') {
-              // Anti-collision mic clamping: gentle lift toward mouth (+19°), wide free outward wave (-42°)
+              // Anti-collision mic clamping: [-25°, +11°] ([-0.78, +0.34] * 0.56 rad)
               const clampedMic = Math.max(-0.78, Math.min(0.34, armParam));
               manualSwing = clampedMic * 0.56 * (isLeftArm ? -1 : 1);
             } else if (poseTag === 'chopsticks') {

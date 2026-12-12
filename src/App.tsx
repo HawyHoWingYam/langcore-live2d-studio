@@ -21,6 +21,7 @@ import {
   createDefaultTrackingConfig,
   EXPRESSION_PRESETS,
   mergeTrackingConfig,
+  resolveExpressionParams,
   type CharacterId,
   type FaceTrackingConfig,
   type HoloCardSettings,
@@ -401,7 +402,7 @@ function parseInitialQuery() {
   const obsMode = sp.get('obs') === '1' || sp.get('obs') === 'true';
   const holoCard =
     !obsMode && (sp.get('card') === '1' || sp.get('card') === 'true' || sp.get('holo') === '1');
-  const rawCharParam = sp.get('char');
+  const rawCharParam = sp.get('char') ?? sp.get('character');
   const matchedPack = findCharacterPack(rawCharParam ?? undefined);
   const charId = matchedPack ? matchedPack.id : DEFAULT_CHARACTER_ID;
   const modeRaw = sp.get('mode');
@@ -773,6 +774,7 @@ export function App() {
   const prevPetOpenForSyncRef = useRef(false);
   const partStatesRef = useRef(partStates);
   partStatesRef.current = partStates;
+  const autoHiddenPartsRef = useRef<Set<string>>(new Set());
   const activeExpressionRef = useRef(activeExpressionId);
   activeExpressionRef.current = activeExpressionId;
   const activeVowelRef = useRef(activeVowelId);
@@ -872,7 +874,10 @@ export function App() {
     setUiParams({ ...snap.params });
     setActiveExpressionId(snap.activeExpressionId);
     setActiveVowelId(snap.activeVowelId);
-    setPartStates(clonePartStates(snap.partStates));
+    const restoredParts = clonePartStates(snap.partStates);
+    partStatesRef.current = restoredParts;
+    autoHiddenPartsRef.current.clear();
+    setPartStates(restoredParts);
     setPhysicsConfig({ ...snap.physicsConfig });
   }, [manualParamsRef]);
 
@@ -1205,6 +1210,8 @@ export function App() {
         if (!cancelled) {
           baseManifestRef.current = baseData;
           availablePartsSetRef.current = new Set(baseData.parts.map((pt) => pt.id));
+          autoHiddenPartsRef.current.clear();
+          partStatesRef.current = initialParts;
           setManifest(data);
           setPartStates(initialParts);
           physicsRef.current.reset();
@@ -1754,7 +1761,8 @@ export function App() {
             partStatesRef.current,
             decision.partPatch,
             curManifest,
-            activePackRef.current.props
+            activePackRef.current.props,
+            { autoHiddenParts: autoHiddenPartsRef.current }
           );
           const diff: Record<string, boolean> = {};
           for (const [k, v] of Object.entries(resolved)) {
@@ -1768,7 +1776,7 @@ export function App() {
           const matchedExpr = EXPRESSION_PRESETS.find((e) => e.id === decision.expressionId);
           if (matchedExpr) {
             setActiveExpressionId(matchedExpr.id);
-            targetExprRef.current = { ...matchedExpr.params };
+            targetExprRef.current = resolveExpressionParams(matchedExpr);
             // Immediately apply non-face-tracked accent params (like ParamEyeStarry) so starry eyes glow live!
             if (typeof matchedExpr.params.ParamEyeStarry === 'number') {
               working.ParamEyeStarry = matchedExpr.params.ParamEyeStarry;
@@ -1786,7 +1794,8 @@ export function App() {
                 partStatesRef.current,
                 exprPatch,
                 curManifest,
-                activePackRef.current.props
+                activePackRef.current.props,
+                { autoHiddenParts: autoHiddenPartsRef.current }
               );
               partStatesRef.current = resolvedExpr;
               setPartStates(resolvedExpr);
@@ -2207,6 +2216,14 @@ export function App() {
 
   const handleChangePartState = useCallback(
     (id: string, patch: { visible?: boolean; opacity?: number }) => {
+      if (typeof patch.visible === 'boolean') {
+        const hiddenByProp = activePackRef.current.props.some(
+          (p) => partStatesRef.current[p.id]?.visible && p.hidesParts?.includes(id)
+        );
+        if (!hiddenByProp) {
+          autoHiddenPartsRef.current.delete(id);
+        }
+      }
       setPartStates((prev) => {
         const nextPart = { ...(prev[id] ?? { visible: true, opacity: 1 }), ...patch };
         if (typeof patch.visible === 'boolean') {
@@ -2222,6 +2239,14 @@ export function App() {
     (groupLabel: string, partIds: string[], visible: boolean) => {
       pushHistory(groupLabel);
       const visPatch: Record<string, boolean> = {};
+      for (const id of partIds) {
+        const hiddenByProp = activePackRef.current.props.some(
+          (p) => partStatesRef.current[p.id]?.visible && p.hidesParts?.includes(id)
+        );
+        if (!hiddenByProp) {
+          autoHiddenPartsRef.current.delete(id);
+        }
+      }
       setPartStates((prev) => {
         const next = { ...prev };
         for (const id of partIds) {
@@ -2247,7 +2272,8 @@ export function App() {
         partStatesRef.current,
         { [propId]: nextVisible },
         baseManifestRef.current,
-        activePack.props
+        activePack.props,
+        { autoHiddenParts: autoHiddenPartsRef.current }
       );
       const visDiff: Record<string, boolean> = {};
       for (const [k, v] of Object.entries(nextStates)) {
@@ -2255,6 +2281,7 @@ export function App() {
           visDiff[k] = v.visible;
         }
       }
+      partStatesRef.current = nextStates;
       setPartStates(nextStates);
       pushSharedControl({ partVisibility: Object.keys(visDiff).length > 0 ? visDiff : { [propId]: nextVisible } });
       petSocketRef.current?.send({
@@ -2287,7 +2314,8 @@ export function App() {
         partStatesRef.current,
         rawPatch,
         baseManifestRef.current,
-        activePack.props
+        activePack.props,
+        { autoHiddenParts: autoHiddenPartsRef.current }
       );
       const visDiff: Record<string, boolean> = {};
       for (const [k, v] of Object.entries(nextStates)) {
@@ -2317,7 +2345,15 @@ export function App() {
     const visible = countWornOutfitAccessories(outfitAccessoryIds, partStatesRef.current) === 0;
     pushHistory(extras.outfitAccessoriesTitle);
     const visPatch: Record<string, boolean> = {};
-    for (const id of outfitAccessoryIds) visPatch[id] = visible;
+    for (const id of outfitAccessoryIds) {
+      visPatch[id] = visible;
+      const hiddenByProp = activePackRef.current.props.some(
+        (p) => partStatesRef.current[p.id]?.visible && p.hidesParts?.includes(id)
+      );
+      if (!hiddenByProp) {
+        autoHiddenPartsRef.current.delete(id);
+      }
+    }
     setPartStates((prev) => {
       const next = { ...prev };
       for (const id of outfitAccessoryIds) {
@@ -2346,6 +2382,8 @@ export function App() {
       resetMap[p.id] = { visible: p.visible, opacity: p.opacity };
       visPatch[p.id] = p.visible;
     }
+    autoHiddenPartsRef.current.clear();
+    partStatesRef.current = resetMap;
     setPartStates(resetMap);
     pushSharedControl({ partVisibility: visPatch });
     showToast(extras.toastLayersReset, { canUndo: true });
@@ -2546,9 +2584,10 @@ export function App() {
       setActiveExpressionId(id);
       setActiveVowelId(null);
       if (preset) {
-        targetExprRef.current = { ...preset.params };
+        const resolvedParams = resolveExpressionParams(preset);
+        targetExprRef.current = resolvedParams;
         if (petOpenRef.current) {
-          for (const [k, v] of Object.entries(preset.params)) {
+          for (const [k, v] of Object.entries(resolvedParams)) {
             if (typeof v === 'number') manualParamsRef.current[k as ParamId] = v;
           }
         }
@@ -2567,7 +2606,8 @@ export function App() {
               partStatesRef.current,
               altPatch,
               curManifest,
-              activePackRef.current.props
+              activePackRef.current.props,
+              { autoHiddenParts: autoHiddenPartsRef.current }
             );
             partStatesRef.current = nextStates;
             setPartStates(nextStates);
@@ -2576,7 +2616,7 @@ export function App() {
               frame: {
                 source: 'manual',
                 mouthOnly: false,
-                params: preset.params,
+                params: resolvedParams,
                 partVisibility: altPatch,
                 ts: Date.now(),
               },
@@ -2587,11 +2627,21 @@ export function App() {
               frame: {
                 source: 'manual',
                 mouthOnly: false,
-                params: preset.params,
+                params: resolvedParams,
                 ts: Date.now(),
               },
             });
           }
+        } else {
+          petSocketRef.current?.send({
+            type: 'frame:params',
+            frame: {
+              source: 'manual',
+              mouthOnly: false,
+              params: resolvedParams,
+              ts: Date.now(),
+            },
+          });
         }
       }
       pushSharedControl({ expressionId: id });
@@ -3073,7 +3123,7 @@ export function App() {
             setActiveVowelId(null);
             const preset = EXPRESSION_PRESETS.find((e) => e.id === ctrl.expressionId);
             if (preset) {
-              targetExprRef.current = { ...preset.params };
+              targetExprRef.current = resolveExpressionParams(preset);
             }
           }
           if (ctrl.partVisibility && typeof ctrl.partVisibility === 'object') {
@@ -3102,7 +3152,7 @@ export function App() {
             if (preset) {
               setActiveExpressionId(preset.id);
               setActiveVowelId(null);
-              targetExprRef.current = { ...preset.params };
+              targetExprRef.current = resolveExpressionParams(preset);
               if (!isObsMode) {
                 pushSharedControl({ expressionId: preset.id });
               }
@@ -3147,15 +3197,17 @@ export function App() {
       onExpression: (expressionId) => {
         const preset = EXPRESSION_PRESETS.find((e) => e.id === expressionId);
         if (!preset) return;
+        const resolvedParams = resolveExpressionParams(preset);
         setActiveExpressionId(preset.id);
         setActiveVowelId(null);
-        targetExprRef.current = { ...preset.params };
+        targetExprRef.current = resolvedParams;
         if (petOpenRef.current) {
-          for (const [k, v] of Object.entries(preset.params)) {
+          for (const [k, v] of Object.entries(resolvedParams)) {
             if (typeof v === 'number') manualParamsRef.current[k as ParamId] = v;
           }
         }
         const curManifest = baseManifestRef.current;
+        let syncedAltPatch: Record<string, boolean> | undefined;
         if (curManifest) {
           const altPatch: Record<string, boolean> = {};
           for (const pt of curManifest.parts) {
@@ -3167,12 +3219,24 @@ export function App() {
               partStatesRef.current,
               altPatch,
               curManifest,
-              activePackRef.current.props
+              activePackRef.current.props,
+              { autoHiddenParts: autoHiddenPartsRef.current }
             );
             partStatesRef.current = nextStates;
             setPartStates(nextStates);
+            syncedAltPatch = altPatch;
           }
         }
+        petSocketRef.current?.send({
+          type: 'frame:params',
+          frame: {
+            source: 'manual',
+            mouthOnly: false,
+            params: resolvedParams,
+            ...(syncedAltPatch ? { partVisibility: syncedAltPatch } : {}),
+            ts: Date.now(),
+          },
+        });
         pushSharedControl({ expressionId: preset.id });
       },
       onProps: (propsPatch) => {
@@ -3180,7 +3244,8 @@ export function App() {
           partStatesRef.current,
           propsPatch,
           baseManifestRef.current,
-          activePackRef.current.props
+          activePackRef.current.props,
+          { autoHiddenParts: autoHiddenPartsRef.current }
         );
         partStatesRef.current = nextStates;
         setPartStates(nextStates);
