@@ -11,6 +11,13 @@ const moods = { neutral: '自然', happy: '開心', excited: '興奮', surprised
 const faces = { happy: 'happy', excited: 'starry', surprised: 'shocked', tense: 'focused', touched: 'cry', playful: 'wink' };
 const titles = { welcome: '開場', countdown: '倒數', congrats: '祝賀', claim_remind: '合照', void_redraw: '補抽', bonus_hype: '加碼' };
 
+function stageScene(bridge, title, spokenText, motionPreset) {
+  const props = motionPreset === 'void_shrug' ? ['prop_void_sweat'] :
+    motionPreset === 'roof_open_hype' ? ['prop_matsuri_fan'] : [];
+  return { title, line: spokenText.replace(/\[\/?JA\]/gu, ''), motionPreset,
+    props: bridge.buildAvatarPartsPatch(props), keyframes: bridge.MOTION_PRESETS[motionPreset] };
+}
+
 // The file player cannot read file:// media through Web Audio. Precompute
 // the same 5.2 × RMS envelope over 20 ms windows and use the media clock.
 export function levels(wav, duration) {
@@ -61,10 +68,7 @@ export async function voiceIndex(show, bridgeFile) {
     const key = 'soundboard_' + scene;
     const { expression, text } = SOUNDBOARD_PRESETS.find(cue => cue.id === scene);
     const { spokenText, motionPreset } = performance({ category: 'soundboard', key, text }, {}, 'roles', db.style);
-    const props = motionPreset === 'void_shrug' ? ['prop_void_sweat'] :
-      motionPreset === 'roof_open_hype' ? ['prop_matsuri_fan'] : [];
-    scenes[scene] = { title, line: spokenText.replace(/\[\/?JA\]/gu, ''), motionPreset,
-      props: bridge.buildAvatarPartsPatch(props), keyframes: bridge.MOTION_PRESETS[motionPreset] };
+    scenes[scene] = stageScene(bridge, title, spokenText, motionPreset);
     for (const voice of Object.keys(voices)) for (const style of Object.keys(styles)) for (const mood of Object.keys(moods)) {
       const row = rows.find(r => r.key === key && r.voiceId === voice && r.personality === style && r.emotion === mood);
       if (!row || row.ext !== 'wav' || !/^[a-f0-9]{64}$/.test(row.sha256) || row.motionPreset !== motionPreset ||
@@ -78,4 +82,57 @@ export async function voiceIndex(show, bridgeFile) {
     }
   }
   return { voices, styles, moods, titles, takes, scenes };
+}
+
+// Read the two fixed, synthetic packs at build time. Verify their lineage
+// before projecting just six public pairs; never pass either manifest to JS.
+export async function wholeIndex(show, bridgeFile) {
+  const require = createRequire(import.meta.url);
+  const bridge = require(bridgeFile);
+  const { digest, SOUNDBOARD_PRESETS } = require(join(show, 'server/speechPlan.js'));
+  const { readBytes } = require(join(show, 'server/audioPacks.js'));
+  const { physical } = require(join(show, 'server/testing/demoBackup.js'));
+  const { inventory, readWav } = require(join(show, 'server/testing/demoWhole.js'));
+  const folders = { A: join(show, 'artifacts/demo-speech-v1'), B: join(show, 'artifacts/demo-whole-v1') };
+  physical(join(show, 'artifacts'));
+  for (const dir of Object.values(folders)) {
+    physical(dir);
+    physical(join(dir, 'audio'));
+  }
+  const manifest = dir => readBytes(join(dir, 'manifest.json'), 8 * 1024 * 1024);
+  const base = manifest(folders.A), revised = manifest(folders.B);
+  const db = JSON.parse(revised.toString('utf8'));
+  if (digest(revised) !== readBytes(join(folders.B, 'synthetic.only'), 64).toString('ascii') ||
+      db.whole?.baseManifestSha256 !== digest(base))
+    throw Error('The rehearsal comparison and its original demo must be the same revision.');
+  const original = inventory(JSON.parse(base.toString('utf8')), false);
+  const updated = inventory(db, true);
+  const scenes = {}, takes = {};
+  const chosen = { countdown: titles.countdown, congrats: titles.congrats, bonus_hype: titles.bonus_hype };
+  for (const [scene, title] of Object.entries(chosen)) {
+    const { text } = SOUNDBOARD_PRESETS.find(cue => cue.id === scene);
+    for (const voice of Object.keys(voices)) {
+      const change = db.whole.replacements.find(r => r.scene === scene && r.voiceId === voice);
+      const A = original.get(change?.takeId), B = updated.get(change?.takeId);
+      if (!A || !B || A.sha256 !== change.previousSha256 || B.sha256 !== change.sha256 ||
+          change.engine !== 'VoxCPM2' || A.motionPreset !== B.motionPreset ||
+          !bridge.MOTION_PRESETS[A.motionPreset] ||
+          [A, B].some(r => r.key !== 'soundboard_' + scene || r.category !== 'soundboard' ||
+            r.voiceId !== voice || r.personality !== 'lively' || r.emotion !== 'excited' ||
+            r.text !== text || r.spokenText !== text))
+        throw Error('Mismatched public rehearsal pair: ' + scene);
+      scenes[scene] ??= stageScene(bridge, title, text, A.motionPreset);
+      if (scenes[scene].motionPreset !== A.motionPreset) throw Error('Inconsistent motion: ' + scene);
+      for (const [slot, row] of Object.entries({ A, B })) {
+        const wav = readWav(join(folders[slot], 'audio'), row);
+        takes[[scene, voice, 'lively', 'excited', slot].join('/')] = {
+          sha: row.sha256, ms: row.durationMs, levels: levels(wav, row.durationMs),
+          expression: bridge.mapLogicalExpressionToStudio(faces.excited),
+        };
+      }
+    }
+  }
+  if (new Set(Object.values(takes).map(t => t.sha)).size !== 12)
+    throw Error('Expected twelve distinct original and whole-line takes.');
+  return { kind: 'whole', voices, styles: { lively: '元氣' }, moods: { excited: '興奮' }, titles: chosen, takes, scenes };
 }

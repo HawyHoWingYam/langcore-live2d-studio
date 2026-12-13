@@ -8,10 +8,10 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const [bridgeFile, name = 'onigiri-mc-rehearsal.html', kind = 'poses', extra] = process.argv.slice(2);
-const speech = kind === 'speech';
-if (!['poses', 'speech'].includes(kind) || extra != null) throw Error('Choose poses or speech');
+const speech = kind === 'speech' || kind === 'whole';
+if (!['poses', 'speech', 'whole'].includes(kind) || extra != null) throw Error('Choose poses, speech or whole');
 if (!bridgeFile || basename(name) !== name || !/^[\w-]+\.html$/.test(name))
-  throw Error('Usage: node scripts/build-stage-rehearsal.mjs <path to the show server/avatarBridge.js> [name.html] [poses|speech]');
+  throw Error('Usage: node scripts/build-stage-rehearsal.mjs <path to the show server/avatarBridge.js> [name.html] [poses|speech|whole]');
 const { TARGET_CHARACTER_ID, MOTION_PRESETS, buildAvatarPartsPatch } = createRequire(import.meta.url)(resolve(bridgeFile));
 if (TARGET_CHARACTER_ID !== 'onigiri_mc') throw Error('Expected the onigiri host preset library.');
 const read = (path) => readFile(join(root, path), 'utf8');
@@ -52,9 +52,11 @@ const { outputFiles, metafile } = await build({
 const bytes = Object.entries(Object.values(metafile.outputs)[0].inputs);
 if (bytes.some(([id, result]) => /mediapipe|stageCamera|fullBodyMocap/i.test(id) && result.bytesInOutput))
   throw Error('Preview must not contain capture logic');
-const programme = speech
-  ? await (await import('./voice-index.mjs')).voiceIndex(show, resolve(bridgeFile))
-  : { scenes, nod: MOTION_PRESETS.name_nod };
+let programme = { scenes, nod: MOTION_PRESETS.name_nod };
+if (speech) {
+  const { voiceIndex, wholeIndex } = await import('./voice-index.mjs');
+  programme = await (kind === 'whole' ? wholeIndex : voiceIndex)(show, resolve(bridgeFile));
+}
 const payload = { id: pack.id, render: pack.render, props: pack.props, rig, ...programme };
 const page = (await read('scripts/' + preview + '.html'))
   .replace('/*__PREVIEW_RUNTIME__*/', () => outputFiles[0].text.replaceAll('</script', '<\\/script'))

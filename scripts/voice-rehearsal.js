@@ -5,17 +5,39 @@ import { Live2DPhysicsEngine } from '../src/engine/physics.ts';
 import { Live2DWebGLRenderer } from '../src/engine/webglRenderer.ts';
 
 const $ = id => document.getElementById(id);
-const { id, rig, render, props, takes, titles, scenes, voices, moods, styles } = JSON.parse($('data').textContent);
-const controls = { titles, voices, styles, moods };
+const { id, rig, render, props, takes, titles, scenes, voices, moods, styles, kind } = JSON.parse($('data').textContent);
+const whole = kind === 'whole';
+const versions = { A: 'A · 原節奏', B: 'B · AI 全句' };
+const prompts = {
+  countdown: '「準備好未」之後，有冇留位畀台下應？倒數嗰三拍夠唔夠力？',
+  congrats: '「恭喜晒」聽唔聽到笑意？留意「得獎同事」四個字有冇趕住收尾。',
+  bonus_hype: '開頭聲「嘩」似唔似真係有驚喜？最後嗰句有冇帶動到全場一齊嗌？',
+};
+if (whole) {
+  document.body.dataset.kind = 'whole';
+  document.title = '飯糰全句試演 · 香港粵語';
+  document.querySelector('h1').textContent = '飯糰全句試演';
+  document.querySelector('.headline').textContent = '香港粵語　／　兩把聲 × 三句對白';
+  const ui = $('whole-ui').content;
+  $('styles').parentElement.replaceWith(ui.querySelector('#focus'));
+  $('moods').parentElement.remove();
+  document.querySelector('.player').remove();
+  document.querySelector('.transport').replaceWith(ui.querySelector('.transport'));
+  document.querySelector('footer').replaceWith(ui.querySelector('footer'));
+  for (const key of ['play', 'compare', 'pair']) $(key).disabled = true;
+}
+$('whole-ui').remove();
+const controls = whole ? { titles, voices } : { titles, voices, styles, moods };
 const selected = { titles: 'countdown', voices: 'female_lively', styles: 'lively', moods: 'excited' };
 let reference = { ...selected, moods: 'neutral' };
-const ident = v => [selected.titles, v.voices, v.styles, v.moods].join('/');
+const ident = (v, compare = false) => [selected.titles, v.voices, v.styles, v.moods].join('/') +
+  (whole ? (compare ? '/A' : '/B') : '');
 const label = v => [voices[v.voices], styles[v.styles], moods[v.moods]].join(' · ');
 const canvas = document.querySelector('canvas');
 const physics = new Live2DPhysicsEngine();
 const reduce = matchMedia('(prefers-reduced-motion: reduce)');
 let renderer, actor, appearance, loaded = false;
-let active, displayed, seq = 0, frame = 0, now, previous;
+let active, displayed, seq = 0, frame = 0, now, previous, followUp;
 const bars = Array.from({ length: 76 }, () => {
   const bar = document.createElement('i');
   $('wave').append(bar);
@@ -31,15 +53,22 @@ function progress(ms) {
 }
 
 function display(choice, compare) {
-  const scene = scenes[selected.titles], take = takes[ident(choice)];
+  const scene = scenes[selected.titles], take = takes[ident(choice, compare)];
   displayed = { choice, take, scene };
   $('line').textContent = scene.line;
   $('badge').textContent = scene.title;
   $('now').textContent = label(choice);
-  $('take').textContent = compare ? '參考' : '所選';
-  $('reference').textContent = '參考　' + label(reference);
-  $('compare').disabled = ident(selected) === ident(reference);
-  $('copy').disabled = $('compare').disabled;
+  if (whole) {
+    $('take').textContent = compare ? versions.A : versions.B;
+    $('prompt').textContent = prompts[selected.titles];
+    $('compare').setAttribute('aria-current', String(compare));
+    $('play').setAttribute('aria-current', String(!compare));
+  } else {
+    $('take').textContent = compare ? '參考' : '所選';
+    $('reference').textContent = '參考　' + label(reference);
+    $('compare').disabled = ident(selected) === ident(reference);
+    $('copy').disabled = $('compare').disabled;
+  }
   bars.forEach((bar, i) => {
     const a = Math.floor(i * take.levels.length / bars.length);
     const b = Math.ceil((i + 1) * take.levels.length / bars.length);
@@ -84,6 +113,8 @@ function settle() {
 }
 
 function stop(message = '已停止', finished = false) {
+  clearTimeout(followUp);
+  followUp = undefined;
   const old = active;
   active = undefined;
   if (old) {
@@ -98,23 +129,25 @@ function stop(message = '已停止', finished = false) {
   settle();
 }
 
-function play(compare) {
-  if (compare && $('compare').disabled) return;
+function play(compare, pair = false) {
+  if ((compare && $('compare').disabled) || (whole && $('play').disabled)) return;
   stop('載入試音…');
-  const choice = { ...(compare ? reference : selected) };
+  const choice = { ...(compare && !whole ? reference : selected) };
   display(choice, compare);
   const { scene, take } = displayed;
   const audio = new Audio();
   const cue = { seq: ++seq, cueId: 'take-' + seq, durationMs: take.ms };
   const job = active = { audio, take, cue, playing: false };
+  const folder = whole && !compare ? 'demo-whole-v1' : 'demo-speech-v1';
   $('stop').disabled = false;
   const failed = () => {
-    if (active === job) stop('未能播放，請檢查本機 demo-speech-v1 音檔。');
+    if (active === job) stop('未能播放，請檢查本機 ' + folder + ' 音檔。');
   };
   audio.onplaying = () => {
     if (job !== active || job.playing) return;
     job.playing = true;
-    $('status').textContent = compare ? '正播放參考組合' : '正播放所選組合';
+    $('status').textContent = whole ? '正播放 ' + $('take').textContent :
+      compare ? '正播放參考組合' : '正播放所選組合';
     if (loaded) {
       actor.audio({ ...cue, status: 'started', motionPreset: scene.motionPreset, props: scene.props,
         keyframes: scene.keyframes, expression: take.expression, emotion: choice.moods,
@@ -125,9 +158,18 @@ function play(compare) {
   audio.ontimeupdate = () => {
     if (active === job && !loaded) progress(audio.currentTime * 1000);
   };
-  audio.onended = () => { if (active === job) stop('已播完', true); };
+  audio.onended = () => {
+    if (active !== job) return;
+    if (!pair) return stop('已播完', true);
+    stop('準備播放 ' + versions.B, true);
+    $('stop').disabled = false;
+    followUp = setTimeout(() => {
+      if (document.hidden) stop('離開頁面，試音已停止');
+      else play(false);
+    }, 300);
+  };
   audio.onerror = failed;
-  audio.src = 'demo-speech-v1/audio/' + take.sha + '.wav';
+  audio.src = folder + '/audio/' + take.sha + '.wav';
   audio.play().catch(failed);
 }
 
@@ -150,7 +192,8 @@ for (const [group, choices] of Object.entries(controls)) {
 
 $('play').onclick = () => play(false);
 $('compare').onclick = () => play(true);
-$('copy').onclick = () => {
+if (whole) $('pair').onclick = () => play(true, true);
+else $('copy').onclick = () => {
   reference = { ...selected };
   display(selected, false);
   stop('參考已更新，揀另一個組合試聽。');
@@ -160,11 +203,12 @@ document.addEventListener('keydown', e => {
   if (e.ctrlKey || e.altKey || e.metaKey || e.repeat || e.isComposing) return;
   if (e.code === 'Escape') stop();
   if (e.code === 'KeyA') play(true);
+  if (whole && e.code === 'KeyB') play(false);
   if (e.code === 'Space' && !e.target.closest('button')) { e.preventDefault(); play(false); }
 });
 document.addEventListener('visibilitychange', () => {
   previous = undefined;
-  if (document.hidden && active) stop('離開頁面，試音已停止');
+  if (document.hidden && (active || followUp !== undefined)) stop('離開頁面，試音已停止');
   request();
 });
 window.addEventListener('pagehide', () => stop());
@@ -189,6 +233,8 @@ async function load() {
     loaded = false;
     $('message').hidden = false;
     $('message').textContent = '未能顯示角色，仍可試聽。請用支援 WebGL 2 的 Edge 或 Chrome。';
+  } finally {
+    if (whole) for (const key of ['play', 'compare', 'pair']) $(key).disabled = false;
   }
 }
 canvas.addEventListener('webglcontextlost', e => {

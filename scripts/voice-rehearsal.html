@@ -82,6 +82,26 @@ kbd{font:12px monospace;background:#fff9eb;border:1px solid #c7bfad;border-radiu
  .row{gap:8px}.options{gap:5px}
 }
 @media(max-width:425px){main{padding:12px 7px}#moods{grid-template-columns:repeat(3,1fr)}nav{grid-template-columns:repeat(3,1fr)}}
+body[data-kind=whole] nav{grid-template-columns:repeat(3,1fr)}
+body[data-kind=whole] .script{min-height:128px}
+body[data-kind=whole] .transport{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+body[data-kind=whole] .transport button{min-width:0}
+body[data-kind=whole] #stop{grid-column:auto}
+body[data-kind=whole] #compare{background:var(--pine);border-color:var(--pine);color:white}
+body[data-kind=whole] .transport small{display:block;margin-top:3px;font-weight:400;opacity:.95;letter-spacing:0}
+body[data-kind=whole] .transport [aria-current=true]{outline:2px solid var(--gold);outline-offset:2px}
+#focus{background:#f3ebd8;padding:14px 18px;border-left:3px solid var(--gold);border-radius:2px 10px 10px 2px}
+#focus b{color:#825023;font-size:14px}
+#prompt{margin-top:5px}
+@media(max-width:755px){
+ body[data-kind=whole] #stage{height:30svh;min-height:215px}
+ body[data-kind=whole] .script{padding:11px 5%;min-height:0}
+ body[data-kind=whole] .caption,body[data-kind=whole] .track{flex-wrap:wrap;gap:4px}
+ body[data-kind=whole] .details{gap:10px;padding:12px}
+ body[data-kind=whole] .deck{padding-top:8px}
+ body[data-kind=whole] #wave{height:30px}
+ #focus{padding:10px 14px;font-size:15px}
+}
 </style>
 </head>
 <body>
@@ -119,6 +139,18 @@ kbd{font:12px monospace;background:#fff9eb;border:1px solid #c7bfad;border-radiu
 <footer><span>試音只用示範對白，唔會改動正式聲庫。轉場時，參考組合同步改讀同一句。</span>
  <span><kbd>Space</kbd> 所選　<kbd>A</kbd> 參考　<kbd>Esc</kbd> 停止</span></footer>
 </main>
+<template id="whole-ui">
+ <aside id="focus"><b>試聽重點</b><p id="prompt"></p></aside>
+ <div class="transport">
+  <button id="compare">▶ A · 原節奏<small>Edge 分段合成</small></button>
+  <button id="play">▶ B · AI 全句<small>VoxCPM2 全句合成</small></button>
+  <button id="pair">順住聽 A → B</button><button id="stop">停止</button>
+ </div>
+ <footer>
+  <span>兩版用同一句對白、同一角色設定同動作。只作本機試演，唔會改動正式聲庫。</span>
+  <span><kbd>A</kbd> 原節奏　<kbd>B</kbd> AI 全句　<kbd>Esc</kbd> 停止</span>
+ </footer>
+</template>
 <script type="application/json" id="data">/*__PRESENTATION__*/</script>
 <script>/*__PREVIEW_RUNTIME__*/</script>
 </body>
