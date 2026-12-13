@@ -16,6 +16,9 @@ export class StageObservations {
   private seen: Partial<Record<Channel, number>> = {};
   private present = new Set<Channel>();
   private blocked = new Set<Channel>();
+  // Allow normal interleaving when a hand is first seen. After a loss,
+  // reject arm poses captured before this side returned to the image.
+  private armValidFrom = { leftHand: -Infinity, rightHand: -Infinity };
   private startedAt: number;
   private mode: StageMode;
   private fps = 0;
@@ -39,6 +42,13 @@ export class StageObservations {
   }
 
   private observe(key: Channel, valid: boolean, at: number) {
+    if (key === 'leftHand' || key === 'rightHand') {
+      const previous = this.seen[key];
+      if (!valid) this.armValidFrom[key] = Infinity;
+      else if (this.armValidFrom[key] === Infinity || (previous !== undefined && at - previous > STALE_MS)) {
+        this.armValidFrom[key] = at;
+      }
+    }
     if (valid) { this.seen[key] = at; this.present.add(key); }
     else this.present.delete(key);
   }
@@ -97,8 +107,8 @@ export class StageObservations {
       const body = /^Param(Body|Leg|Arm)/.test(key);
       if (body) {
         if (!includesPose || this.mode === 'face' || !m.pose || this.blocked.has('pose')) continue;
-        if (key === 'ParamArmL' && !this.fresh('leftHand', now)) continue;
-        if (key === 'ParamArmR' && !this.fresh('rightHand', now)) continue;
+        if (key === 'ParamArmL' && (!this.fresh('leftHand', now) || m.frameAt < this.armValidFrom.leftHand)) continue;
+        if (key === 'ParamArmR' && (!this.fresh('rightHand', now) || m.frameAt < this.armValidFrom.rightHand)) continue;
       } else if (!includesFace || !m.face || this.blocked.has('face')) continue;
       this.held[key] = val;
     }
@@ -238,11 +248,34 @@ export class StageCamera {
     const requestedDevice = command.startCamera ? command.deviceId : this.deviceId;
     const restart = command.startCamera && this.data?.status(performance.now()).rearm.includes('frame');
     if (!restart && !this.pending && this.tracker.isRunning() && requestedDevice === this.deviceId) {
+      const epoch = this.epoch;
+      const cfg = this.cfg;
+      const current = () => epoch === this.epoch && cfg === this.cfg && this.tracker.isRunning();
+      if (this.startupTimer !== null) clearTimeout(this.startupTimer);
       try {
-        if (this.inference) this.inference.configure(this.cfg);
-        else if (!this.tracker.resetProjectionMode(this.cfg.poseMode, !faceOnly)) return this.fault('body-model-unavailable');
-      } catch { return this.fault('tracking-error'); }
-      this.data = new StageObservations(mode, performance.now());
+        if (this.inference) {
+          const now = performance.now();
+          const ready = this.inference.reconfigure(cfg, this.cpuOnly, now - REARM_MS);
+          if (!current()) { await ready; return; }
+          // Other detectors continue on the same stream while an expired
+          // worker reloads. Don't start a frame-loss clock with no active slot.
+          this.data = this.inference.acceptingFrames ? new StageObservations(mode, now) : null;
+          this.startupTimer = setTimeout(() => {
+            if (current()) this.fault('camera-start-timeout');
+          }, 20_000);
+          await ready;
+          if (!current()) return;
+          if (this.startupTimer !== null) clearTimeout(this.startupTimer);
+          this.startupTimer = null;
+          this.data ??= new StageObservations(mode, performance.now());
+        } else {
+          if (!this.tracker.resetProjectionMode(cfg.poseMode, !faceOnly)) return this.fault('body-model-unavailable');
+          this.data = new StageObservations(mode, performance.now());
+        }
+      } catch {
+        if (current()) this.fault('tracking-error');
+        return;
+      }
       this.report('camera-started');
       return;
     }

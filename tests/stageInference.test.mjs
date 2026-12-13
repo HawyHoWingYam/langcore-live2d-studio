@@ -310,6 +310,162 @@ test('a wedged worker stays latched until manual rearm and cannot keep the new c
   assert.equal(h.camera.sample(), undefined);
 });
 
+// A single worker can stop replying while its peers keep the camera clock
+// fresh. The fixture uses the same per-detector alternation as the projection.
+async function staleSlot(t, detector, age = 1500) {
+  const h = harness(t, true);
+  await h.start('full');
+  const active = () => h.workers.filter(w => !w.terminations);
+  const stuck = active().find(w => w.last('prepare').detector === detector);
+  const results = {
+    face: sample(7),
+    hand: { face: false, hands: ['L', 'R'], params: {} },
+    pose: { face: false, pose: true, params: { ParamArmL: 0.6, ParamLegR: 0.3 } },
+  };
+  function tick(ms = 33, skip = stuck) {
+    h.video.tick(ms);
+    for (const worker of active()) {
+      const frame = worker.last('frame');
+      if (worker !== skip && frame && !frame.frame.closes) worker.result(frame, results[worker.last('prepare').detector]);
+    }
+  }
+  for (let i = 0; i < 4; i++) tick(33, null);
+  tick();
+  if (detector === 'hand') tick();
+  const pending = stuck.last('frame');
+  assert.equal(pending.frame.closes, 0);
+  for (let remaining = age; remaining > 0; remaining -= 100) tick(Math.min(remaining, 100));
+  assert.equal(h.clock.now - pending.at, age);
+  assert.equal(h.workers.length, 3);
+  assert.equal(h.camera.data.status(h.clock.now).frameAgeMs, 0);
+  assert.equal(h.streams.length, 1);
+  return { ...h, active, tick, stuck, pending };
+}
+
+test('manual rearm replaces only the expired pose owner, keeping healthy face and hand workers live', async t => {
+  const h = await staleSlot(t, 'pose');
+  const [face, hand] = h.workers;
+  assert.deepEqual(h.camera.data.status(h.clock.now).rearm, ['pose']);
+  const oldReply = h.stuck.onmessage, oldError = h.stuck.onerror;
+  await h.camera.configure('full', {});
+  await h.camera.configure('full', { calibrate: true });
+  assert.equal(h.workers.length, 3);
+  const rearm = h.camera.configure('full', { startCamera: true, deviceId: 'camera-1' });
+  await h.flush();
+  const next = h.workers[3];
+  assert.equal(next.last('prepare').detector, 'pose');
+  assert.equal(next.last('prepare').cpuOnly, true);
+  assert.equal(h.pending.frame.closes, 1);
+  assert.equal(h.stuck.terminations, 1);
+  assert.deepEqual(h.active(), [face, hand, next]);
+  assert.equal(h.streams.length, 1);
+  assert.equal(h.streams[0].track.stops, 0);
+  h.tick();
+  h.tick();
+  assert.equal(h.camera.sample().ParamAngleX, 7);
+  assert.equal(h.camera.data.status(h.clock.now).leftHand, true);
+  assert.equal(h.camera.sample().ParamArmL, undefined);
+  next.ready();
+  await rearm;
+  assert.equal(next.last('configure').newSource, true);
+  assert.equal(face.last('configure').newSource, false);
+  h.tick(33, next);
+  const frame = next.last('frame');
+  // Even matching timestamps and revisions cannot transfer a permit
+  // between different Worker instances.
+  oldReply({ data: { type: 'result', revision: frame.revision, at: frame.at,
+    measurements: { face: false, pose: true, params: { ParamArmL: -1 } } } });
+  oldError();
+  assert.equal(h.camera.sample().ParamArmL, undefined);
+  h.tick(33, next);
+  h.tick(33, next);
+  assert.equal(next.last('frame'), frame);
+  next.result(frame, { face: false, pose: true, params: { ParamArmL: 0.6, ParamLegR: 0.8 } });
+  assert.equal(h.camera.sample().ParamArmL, 0.6);
+  assert.equal(h.camera.sample().ParamLegR, 0.8);
+  assert.deepEqual(h.camera.data.status(h.clock.now).rearm, []);
+});
+
+test('mode changes share one replacement and only the latest mode can arm it', async t => {
+  const h = await staleSlot(t, 'face');
+  const first = h.camera.configure('face', {});
+  await h.flush();
+  const next = h.workers[3];
+  assert.equal(next.last('prepare').detector, 'face');
+  h.video.tick(1600); // No active detector in face-only mode until ready.
+  const latest = h.camera.configure('upper', {});
+  await h.flush();
+  assert.equal(h.workers.length, 4);
+  next.ready();
+  await Promise.all([first, latest]);
+  assert.equal(next.messages.filter(m => m.type === 'configure').length, 1);
+  assert.equal(next.last('configure').config.poseMode, 'upper');
+  assert.equal(next.last('configure').config.enableHandTracking, true);
+  assert.equal(h.camera.mode, 'upper');
+  assert.equal(h.reports.filter(([type]) => type === 'camera-started').length, 2);
+  h.tick();
+  assert.equal(h.camera.sample().ParamAngleX, 7);
+  assert.deepEqual(h.camera.data.status(h.clock.now).rearm, []);
+});
+
+test('camera stop cancels a hand replacement and obsolete sessions cannot restart or feed a new stream', async t => {
+  const h = await staleSlot(t, 'hand');
+  assert.deepEqual(h.camera.data.status(h.clock.now).rearm, []);
+  const old = h.camera.configure('full', { startCamera: true, deviceId: 'camera-1' });
+  await h.flush();
+  const next = h.workers[3];
+  assert.equal(next.last('prepare').detector, 'hand');
+  const stale = next.onmessage;
+  h.camera.stop();
+  await old;
+  assert.equal(next.terminations, 1);
+  assert.equal(h.callbacks.size, 0);
+  assert.equal(h.camera.sample(), undefined);
+  const fresh = h.camera.configure('full', { startCamera: true, deviceId: 'camera-2' });
+  await h.flush();
+  stale({ data: { type: 'ready' } });
+  stale({ data: { type: 'error', reason: 'tracking-error' } });
+  h.active().forEach(w => w.ready());
+  await fresh;
+  h.tick();
+  h.tick();
+  assert.equal(h.streams.length, 2);
+  assert.equal(h.streams[0].track.stops, 1);
+  assert.equal(h.streams[1].track.stops, 0);
+  assert.equal(h.camera.data.status(h.clock.now).leftHand, true);
+  assert.equal(h.reports.some(([type]) => type === 'camera-error'), false);
+  assert.equal(h.reports.filter(([type]) => type === 'camera-started').length, 2);
+});
+
+test('a late but unexpired worker keeps its permit and cannot update the new mode', async t => {
+  const h = await staleSlot(t, 'pose', 1499);
+  await h.camera.configure('upper', {});
+  assert.equal(h.workers.length, 3);
+  assert.equal(h.pending.frame.closes, 0);
+  h.stuck.result(h.pending, { face: false, pose: true, params: { ParamLegR: 1 } });
+  assert.equal(h.camera.sample().ParamLegR, undefined);
+  h.tick(33, null);
+  assert.equal(h.camera.data.status(h.clock.now).pose, true);
+});
+
+test('a timed-out replacement is closed once and cannot initiate another capture', async t => {
+  const h = await staleSlot(t, 'pose');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = h.camera.configure('full', { startCamera: true, deviceId: 'camera-1' });
+  await h.flush();
+  t.mock.timers.tick(19_999);
+  assert.equal(h.streams[0].track.stops, 0);
+  t.mock.timers.tick(1);
+  await pending;
+  assert.equal(h.reports.at(-1)[1], 'camera-start-timeout');
+  assert.equal(h.streams[0].track.stops, 1);
+  assert.equal(h.callbacks.size, 0);
+  assert.equal(h.workers[3].terminations, 1);
+  t.mock.timers.tick(40_000);
+  assert.equal(h.workers.length, 4);
+  assert.equal(h.streams.length, 1);
+});
+
 test('camera modes share capture, calibration goes to the current source only, switching cameras clears neutral offsets', async t => {
   const h = harness(t);
   await h.start();
@@ -465,6 +621,70 @@ test('parallel CPU slots isolate a slow hand or body result from consecutive bli
   assert.equal(hand.messages.filter(m=>m.type==='frame').length, 1);
   assert.equal(pose.messages.filter(m=>m.type==='frame').length, 1);
   assert.equal(h.streams.length, 1);
+});
+
+for (const [lost, other] of [['L', 'R'], ['R', 'L']]) {
+  test('delayed pose cannot move arm ' + lost + ' across a hand exit and re-entry', () => {
+    const data = new StageObservations('full', 0);
+    const arm = 'ParamArm' + lost;
+    const opposite = 'ParamArm' + other;
+    const hands = (frameAt, sides, now = frameAt) =>
+      data.record({ detector: 'hand', frameAt, hands: sides, face: false, params: {} }, 30, now);
+    const pose = (frameAt, now, params) =>
+      data.record({ detector: 'pose', frameAt, pose: true, face: false, params }, 30, now);
+    hands(460, ['L', 'R']);
+    pose(470, 475, { [arm]: 0.2, [opposite]: 0.3 });
+    hands(500, [other]);
+    hands(700, ['L', 'R']);
+    // This pose is just 100 ms old but was captured during the gap.
+    pose(620, 720, { [arm]: -1, [opposite]: 0.8, ParamLegR: 0.4 });
+    assert.equal(data.held[arm], 0.2);
+    assert.equal(data.held[opposite], 0.8);
+    assert.equal(data.held.ParamLegR, 0.4);
+    assert.equal(data.status(720).poseAgeMs, 100);
+    // An out-of-order missing hand cannot invalidate the return, and a
+    // continuing observation must not push the boundary forward.
+    hands(660, [other], 730);
+    hands(740, ['L', 'R']);
+    pose(700, 750, { [arm]: 0.7 });
+    assert.equal(data.held[arm], 0.7);
+    assert.deepEqual(data.status(750).rearm, []);
+  });
+}
+
+test('first observation allows normal 66 ms detector skew, a silent hand gap opens a new window', () => {
+  const data = new StageObservations('upper', 0);
+  const hand = frameAt =>
+    data.record({ detector: 'hand', frameAt, hands: ['L'], face: false, params: {} }, 30, frameAt);
+  const pose = (frameAt, now, value) =>
+    data.record({ detector: 'pose', frameAt, pose: true, face: false, params: { ParamArmL: value } }, 30, now);
+  hand(133);
+  pose(100, 166, 0.3);
+  assert.equal(data.held.ParamArmL, 0.3);
+  hand(383); // A gap of exactly 250 ms still counts as continuous.
+  pose(360, 390, 0.6);
+  assert.equal(data.held.ParamArmL, 0.6);
+  hand(634); // 251 ms, with no explicit negative hand result.
+  pose(600, 650, -0.9);
+  assert.equal(data.held.ParamArmL, 0.6);
+  pose(660, 680, 0.4);
+  assert.equal(data.held.ParamArmL, 0.4);
+});
+
+test('one hand and ankle can return on the same frame after a long exit with face and shoulders in view', () => {
+  const data = new StageObservations('full', 0);
+  const sample = (frameAt, hands, params) =>
+    data.record({ frameAt, face: true, pose: true, hands, params }, 30, frameAt);
+  sample(10, ['L', 'R'], { ParamArmL: 0.4, ParamLegL: 0.3 });
+  for (let at = 110; at <= 2010; at += 100) sample(at, ['R'], { ParamArmL: -1, ParamLegR: 0.6 });
+  assert.equal(data.held.ParamArmL, 0.4);
+  assert.equal(data.held.ParamLegL, 0.3);
+  assert.equal(data.held.ParamLegR, 0.6);
+  assert.deepEqual(data.status(2010).rearm, []);
+  sample(2040, ['L', 'R'], { ParamArmL: 0.8, ParamLegL: 0.7, ParamLegR: 0.1 });
+  assert.equal(data.held.ParamArmL, 0.8);
+  assert.equal(data.held.ParamLegL, 0.7);
+  assert.equal(data.status(2040).warning, null);
 });
 
 test('detector timestamps only advance and stale observations cannot cross channels', () => {

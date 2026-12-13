@@ -87,6 +87,23 @@ export class ProjectionInference {
     this.configured = true;
   }
 
+  get acceptingFrames() { return this.configured; }
+
+  // Called only by a manual rearm or a deliberate mapping change. A
+  // healthy detector can still own a frame from the previous revision.
+  async reconfigure(config: FaceTrackingConfig, cpuOnly: boolean, expiredBefore: number) {
+    const expired = this.inFlight && this.inFlight.at <= expiredBefore;
+    if (expired) this.dispose();
+    if (expired || this.cancel) {
+      // A second mode request can share model loading. Only the latest
+      // mapping on the same session may configure the replacement.
+      const revision = ++this.revision;
+      await this.prepare(cpuOnly);
+      if (revision !== this.revision) return;
+    }
+    this.configure(config);
+  }
+
   calibrate() {
     if (this.configured) this.worker?.postMessage({ type: 'calibrate', revision: this.revision });
   }
@@ -176,6 +193,19 @@ export class ParallelProjectionInference {
     this.face.configure(config);
     this.hand.configure(config);
     this.pose.configure(config);
+    this.setMapping(config);
+  }
+
+  get acceptingFrames() {
+    return this.face.acceptingFrames || (this.body && (this.hand.acceptingFrames || this.pose.acceptingFrames));
+  }
+
+  async reconfigure(config: FaceTrackingConfig, cpuOnly: boolean, expiredBefore: number) {
+    this.setMapping(config);
+    await Promise.all([this.face, this.hand, this.pose].map(slot => slot.reconfigure(config, cpuOnly, expiredBefore)));
+  }
+
+  private setMapping(config: FaceTrackingConfig) {
     this.body = config.enablePoseTracking;
     this.turn = this.fps = 0;
     this.lastTime = -1;
