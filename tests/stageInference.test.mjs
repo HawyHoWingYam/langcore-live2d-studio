@@ -428,6 +428,48 @@ async function staleSlot(t, detector, age = 1500) {
   return { ...h, active, tick, stuck, pending };
 }
 
+test('only a fresh full-body pose can frame the next face, never a hand or a new camera session', async t => {
+  const h = harness(t, true);
+  await h.start('full');
+  const [face, hand, pose] = h.workers;
+  const area = { x: 510, y: 10, size: 224, width: 1280, height: 720 };
+  const visible = { face: false, pose: true, headRegion: area, params: {} };
+  h.video.tick();
+  assert.equal(face.last('frame').headRegion, undefined);
+  face.result(face.last('frame'));
+  const first = pose.last('frame');
+  assert.equal(first.headRegion, undefined);
+  pose.result(first, visible);
+  h.video.tick();
+  assert.deepEqual(face.last('frame').headRegion, area);
+  assert.equal(hand.last('frame').headRegion, undefined);
+  face.result(face.last('frame'));
+  hand.result(hand.last('frame'), { face: false, hands: [], params: {} });
+  h.video.tick(192);
+  assert.equal(face.last('frame').headRegion, undefined, 'stale pose');
+  face.result(face.last('frame'));
+  const late = pose.last('frame');
+  await h.camera.configure('upper', {});
+  pose.result(late, visible);
+  h.video.tick();
+  assert.equal(face.last('frame').headRegion, undefined, 'delayed previous mapping');
+  face.result(face.last('frame'));
+  pose.result(pose.last('frame'), visible);
+  h.video.tick();
+  assert.equal(face.last('frame').headRegion, undefined, 'upper body uses the full image');
+  face.result(face.last('frame'));
+  hand.result(hand.last('frame'), { face: false, hands: [], params: {} });
+  await h.camera.configure('full', {});
+  h.video.tick();
+  assert.equal(face.last('frame').headRegion, undefined);
+  face.result(face.last('frame'));
+  pose.result(pose.last('frame'), visible);
+  await h.start('full', 'camera-2');
+  h.video.tick();
+  assert.equal(face.last('frame').headRegion, undefined, 'a different camera must find its own subject');
+  assert.equal(h.streams.length, 2);
+});
+
 test('manual rearm replaces only the expired pose owner, keeping healthy face and hand workers live', async t => {
   const h = await staleSlot(t, 'pose');
   const [face, hand] = h.workers;

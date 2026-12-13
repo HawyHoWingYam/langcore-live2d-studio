@@ -1,3 +1,4 @@
+import { HeadGuide, type HeadRegion } from './projectionHead.ts';
 import type { FaceTrackingConfig } from '../types/live2d.ts';
 import type { FullBodyStepResult, ProjectionDetector } from './fullBodyMocap.ts';
 
@@ -108,7 +109,7 @@ export class ProjectionInference {
     if (this.configured) this.worker?.postMessage({ type: 'calibrate', revision: this.revision });
   }
 
-  process(video: HTMLVideoElement, missed: number) {
+  process(video: HTMLVideoElement, missed: number, headRegion?: HeadRegion) {
     if (!this.worker || !this.configured || video.readyState < 2 || video.currentTime === this.lastTime) return;
     this.lastTime = video.currentTime;
     const at = performance.now();
@@ -126,7 +127,7 @@ export class ProjectionInference {
     const frame = new VideoFrame(video, { timestamp: Math.round(at * 1000) });
     this.inFlight = { revision: this.revision, at };
     try {
-      this.worker.postMessage({ type: 'frame', revision: this.revision, at, frame }, [frame]);
+      this.worker.postMessage({ type: 'frame', revision: this.revision, at, frame, headRegion }, [frame]);
     } catch (error) {
       frame.close();
       this.inFlight = null;
@@ -168,6 +169,8 @@ export class ParallelProjectionInference {
   private hand: ProjectionInference;
   private pose: ProjectionInference;
   private body = false;
+  private readonly headGuide = new HeadGuide();
+  private guideFullBody = false;
   private preparation = 0;
   private turn = 0;
   private lastTime = -1;
@@ -179,7 +182,12 @@ export class ParallelProjectionInference {
   ) {
     const slot = (detector: ProjectionDetector) => new ProjectionInference(onFailure, (sample, fps, missed) => {
       if (detector === 'face') this.fps = fps;
-      onSample({ ...sample, detector }, this.fps, missed);
+      // Only the accepted, current-revision pose can guide the face worker.
+      const { headRegion, ...measurements } = sample;
+      if (this.guideFullBody && detector === 'pose') {
+        this.headGuide.observe(sample.pose ? headRegion : undefined, sample.frameAt);
+      }
+      onSample({ ...measurements, detector }, this.fps, missed);
     }, detector);
     this.face = slot('face');
     this.hand = slot('hand');
@@ -215,7 +223,9 @@ export class ParallelProjectionInference {
   }
 
   private setMapping(config: FaceTrackingConfig) {
+    this.headGuide.reset();
     this.body = config.enablePoseTracking;
+    this.guideFullBody = this.body && config.poseMode === 'full';
     this.turn = this.fps = 0;
     this.lastTime = -1;
   }
@@ -228,12 +238,13 @@ export class ParallelProjectionInference {
   process(video: HTMLVideoElement, missed: number) {
     if (video.readyState < 2 || video.currentTime === this.lastTime) return;
     this.lastTime = video.currentTime;
-    this.face.process(video, missed);
+    this.face.process(video, missed, this.headGuide.current(performance.now()));
     if (this.body) (this.turn++ % 2 ? this.hand : this.pose).process(video, 0);
   }
 
   stop() {
     ++this.preparation;
+    this.headGuide.reset();
     this.face.stop();
     this.hand.stop();
     this.pose.stop();
@@ -242,6 +253,7 @@ export class ParallelProjectionInference {
 
   dispose() {
     ++this.preparation;
+    this.headGuide.reset();
     this.face.dispose();
     this.hand.dispose();
     this.pose.dispose();

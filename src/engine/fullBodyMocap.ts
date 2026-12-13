@@ -9,6 +9,7 @@ import type {
   ParamValues,
   TrackingTelemetry,
 } from '../types/live2d';
+import { FaceWindow, HeadGuide, locateHead, toSourcePoint, type HeadRegion } from './projectionHead.ts';
 import { OneEuroFilter } from './bezierWarp.ts';
 import { computeEyeAndGazeParams } from './petFaceCompensation.ts';
 import {
@@ -67,6 +68,8 @@ export interface FullBodyStepResult {
   /** Only fresh measurements, never cached values. Used by manually controlled projections. */
   measurements?: {
     detector?: ProjectionDetector;
+    headRegion?: HeadRegion;
+    focused?: boolean;
     frameAt: number;
     face: boolean;
     hands?: ('L' | 'R')[];
@@ -89,6 +92,8 @@ const neutralPose = {
  */
 export class FullBodyMocapTracker {
   private detector?: ProjectionDetector;
+  private readonly headGuide = new HeadGuide();
+  private readonly faceWindow = new FaceWindow();
   private faceLandmarker: FaceLandmarker | null = null;
   private gestureRecognizer: GestureRecognizer | null = null;
   private poseLandmarker: PoseLandmarker | null = null;
@@ -314,6 +319,8 @@ export class FullBodyMocapTracker {
     this.sessionSeq++;
     this.running = false;
     this.detector = undefined;
+    this.headGuide.reset();
+    this.faceWindow.reset();
     this.lastVideoTime = -1;
     this.latestFaceLandmarks = [];
     this.latestHandLandmarks = [];
@@ -376,6 +383,8 @@ export class FullBodyMocapTracker {
     const missingPose = (!this.detector || this.detector === 'pose') && !this.poseLandmarker;
     if (!this.running || (requireBody && (missingHands || missingPose))) return false;
     this.activePoseMode = mode;
+    this.headGuide.reset();
+    this.faceWindow.reset();
     this.groovePhase = 0;
     this.prevWristX.clear();
     this.lastHandObs = [];
@@ -410,7 +419,7 @@ export class FullBodyMocapTracker {
   public step(
     config: FaceTrackingConfig,
     options?: { petEyeCompensation?: boolean; availableParts?: ReadonlySet<string>; manualProjection?: boolean;
-      frame?: VideoFrame }
+      frame?: VideoFrame; headRegion?: HeadRegion }
   ): FullBodyStepResult {
     const input = options?.frame ?? this.video;
     const needsFace = !this.detector || this.detector === 'face';
@@ -497,16 +506,24 @@ export class FullBodyMocapTracker {
     this.lastDetectTs = detectTs;
 
     // --- 1. FaceLandmarker (every frame, wrapped safely against transient 0x0 video frames) ---
+    const focus = options?.manualProjection && config.poseMode === 'full' && config.enablePoseTracking;
+    const region = focus ? (this.detector === 'face' ? options?.headRegion : this.headGuide.current(now)) : undefined;
+    let focused = false;
     let faceResult: ReturnType<FaceLandmarker['detectForVideo']> | null = null;
     try {
       if (hasSize && this.faceLandmarker) {
-        faceResult = this.faceLandmarker.detectForVideo(input, detectTs);
+        const crop = region ? this.faceWindow.sample(input, region) : undefined;
+        focused = !!crop;
+        faceResult = this.faceLandmarker.detectForVideo(crop ?? input, detectTs);
       }
     } catch {
       faceResult = null;
+    } finally {
+      if (focused) this.faceWindow.clear();
     }
     const hasFace = Boolean(faceResult?.faceLandmarks && faceResult.faceLandmarks.length > 0);
-    this.latestFaceLandmarks = hasFace && faceResult ? faceResult.faceLandmarks[0] : [];
+    const facePoints = hasFace && faceResult ? faceResult.faceLandmarks[0] : [];
+    this.latestFaceLandmarks = focused && region ? facePoints.map(p => toSourcePoint(p, region)) : facePoints;
 
     const mirrorSign = config.mirror ? -1 : 1;
     const target: Partial<ParamValues> = {};
@@ -514,6 +531,7 @@ export class FullBodyMocapTracker {
     const measurements: NonNullable<FullBodyStepResult['measurements']> = {
       frameAt: now, face: hasFace, params: {}, detector: this.detector,
     };
+    if (focused) measurements.focused = true;
     let faceCue: FaceCueObservation | null = null;
     let blinkL = 0;
     let blinkR = 0;
@@ -720,6 +738,13 @@ export class FullBodyMocapTracker {
       const visible = (i: number) => Boolean(plm?.[i] && Number.isFinite(plm[i].y) &&
         Number.isFinite(plm[i].x) && (plm[i].visibility ?? 1) >= 0.5);
       measurements.pose = Boolean(plm && plm.length >= 29 && (!manual || (visible(11) && visible(12))));
+      if (focus) {
+        const hint = plm && measurements.pose ? locateHead(plm,
+          'displayWidth' in input ? input.displayWidth : input.videoWidth,
+          'displayHeight' in input ? input.displayHeight : input.videoHeight) : undefined;
+        if (this.detector === 'pose') measurements.headRegion = hint;
+        else this.headGuide.observe(hint, now);
+      }
       if (plm && measurements.pose) {
         this.latestPoseLandmarks = plm;
         const lSh = plm[11];
