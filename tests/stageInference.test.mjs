@@ -1,0 +1,431 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { ProjectionInference } from '../src/engine/projectionInference.ts';
+import { StageCamera } from '../src/engine/stageCamera.ts';
+import { FullBodyMocapTracker } from '../src/engine/fullBodyMocap.ts';
+import { createDefaultTrackingConfig } from '../src/types/live2d.ts';
+
+const config = (body = false) => createDefaultTrackingConfig({
+  poseMode: body ? 'full' : 'upper', enableHandTracking: body, enablePoseTracking: body,
+});
+const sample = (angle = 3) => ({ face: true, params: { ParamAngleX: angle } });
+
+function replace(t, key, value) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, key);
+  Object.defineProperty(globalThis, key, { configurable: true, value });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, key, original);
+    else delete globalThis[key];
+  });
+}
+
+function fakeStream() {
+  const track = Object.assign(new EventTarget(), {
+    readyState: 'live', stops: 0,
+    stop() { this.stops++; this.readyState = 'ended'; },
+  });
+  return { track, getTracks: () => [track], getVideoTracks: () => [track] };
+}
+
+// Only in-memory sources. A successful transfer gives ownership to the worker,
+// which either closes the frame after analysis or relinquishes it on termination.
+function harness(t) {
+  const workers = [], frames = [], streams = [], reports = [], errors = [], samples = [];
+  const clock = { now: 100 };
+  const transfer = new Set();
+  class Frame {
+    closes = 0;
+    constructor(video, { timestamp }) {
+      this.timestamp = timestamp;
+      this.displayWidth = video.videoWidth;
+      this.displayHeight = video.videoHeight;
+      frames.push(this);
+    }
+    close() { this.closes++; transfer.delete(this); }
+  }
+  class StubWorker {
+    messages = [];
+    terminations = 0;
+    constructor(url, options) {
+      assert.match(url.href, /stageInference\.worker\.ts$/);
+      assert.equal(options.type, 'module');
+      workers.push(this);
+    }
+    postMessage(message, list) {
+      if (clock.throwOn === message.type) throw new Error('transfer failed');
+      if (message.type === 'frame') {
+        assert.deepEqual(list, [message.frame]);
+        assert.equal(transfer.size, 0, 'only one outstanding frame');
+        transfer.add(message.frame);
+      }
+      this.messages.push(message);
+    }
+    send(data) { this.onmessage?.({ data }); }
+    ready() { this.send({ type: 'ready' }); }
+    last(type) { return this.messages.filter(m => m.type === type).at(-1); }
+    result(frame, measurements = sample()) {
+      if (!frame.frame.closes) frame.frame.close();
+      this.send({ type: 'result', revision: frame.revision, at: frame.at, measurements });
+    }
+    terminate() {
+      this.terminations++;
+      for (const m of this.messages) if (transfer.has(m.frame)) m.frame.close();
+    }
+  }
+  replace(t, 'document', { baseURI: 'http://127.0.0.1:5173/' });
+  replace(t, 'performance', { now: () => clock.now });
+  replace(t, 'Worker', StubWorker);
+  replace(t, 'VideoFrame', Frame);
+  replace(t, 'OffscreenCanvas', class {});
+  const media = {
+    async getUserMedia(constraints) {
+      assert.equal(constraints.audio, false);
+      const stream = fakeStream();
+      streams.push(stream);
+      return stream;
+    },
+  };
+  replace(t, 'navigator', { mediaDevices: media });
+  const callbacks = new Map();
+  let id = 0, presented = 0;
+  const video = {
+    readyState: 2, currentTime: 0, videoWidth: 1280, videoHeight: 720,
+    async play() {},
+    requestVideoFrameCallback(cb) { callbacks.set(++id, cb); return id; },
+    cancelVideoFrameCallback(n) { callbacks.delete(n); },
+    tick(ms = 33) {
+      clock.now += ms;
+      video.currentTime += ms / 1000;
+      const entries = [...callbacks.values()];
+      callbacks.clear();
+      for (const cb of entries) cb(clock.now, { presentedFrames: ++presented });
+    },
+  };
+  const camera = new StageCamera(video, (...args) => reports.push(args), true);
+  const inference = new ProjectionInference(reason => errors.push(reason), (...args) => samples.push(args));
+  t.after(() => {
+    camera.dispose();
+    inference.dispose();
+    assert.equal(callbacks.size, 0);
+    assert.equal(transfer.size, 0);
+    for (const frame of frames) assert.equal(frame.closes, 1);
+    for (const stream of streams) assert.equal(stream.track.stops, 1);
+  });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  async function start(mode = 'face', deviceId = 'camera-1') {
+    const boot = camera.configure(mode, { startCamera: true, deviceId });
+    await flush();
+    workers.at(-1)?.ready();
+    await boot;
+  }
+  return { workers, streams, frames, reports, errors, samples, video, clock, camera, inference, media, callbacks, start, flush };
+}
+
+test('prepare is single-flight, stop cancels loading and an old worker cannot revive the next session', async t => {
+  const { workers, inference, video, frames, errors } = harness(t);
+  const init = inference.prepare(true);
+  assert.equal(inference.prepare(true), init);
+  const first = workers[0];
+  assert.deepEqual(first.messages, [{ type: 'prepare', cpuOnly: true, base: document.baseURI }]);
+  inference.process(video, 0);
+  assert.equal(frames.length, 0);
+  inference.stop();
+  await assert.rejects(init, /cancel/i);
+  assert.equal(first.terminations, 1);
+  const newer = inference.prepare(true);
+  first.ready();
+  first.onerror?.();
+  workers[1].ready();
+  await newer;
+  inference.configure(config());
+  inference.stop();
+  inference.process(video, 0);
+  assert.equal(frames.length, 0);
+  assert.deepEqual(errors, []);
+});
+
+test('late results and errors cannot mutate the next mapping or grant an extra frame permit', async t => {
+  const { inference, workers, video, clock, samples, errors, frames } = harness(t);
+  const p = inference.prepare(true);
+  const worker = workers[0];
+  worker.ready();
+  await p;
+  inference.configure(config(true));
+  inference.process(video, 0);
+  const prior = worker.last('frame');
+  inference.configure(config());
+  video.tick();
+  inference.process(video, 0);
+  assert.equal(frames.length, 1);
+  worker.result(prior);
+  assert.equal(samples.length, 0);
+  video.tick();
+  inference.process(video, 1);
+  const current = worker.last('frame');
+  worker.result(prior);
+  worker.send({ type: 'error', revision: prior.revision, reason: 'body-model-unavailable' });
+  assert.deepEqual(errors, []);
+  video.tick();
+  inference.process(video, 1);
+  assert.equal(frames.length, 2);
+  worker.result(current);
+  assert.equal(samples.length, 1);
+  assert.equal(samples[0][0].frameAt, clock.now - 33);
+  assert.equal(samples[0][2], 4);
+  inference.process(video, 1);
+  assert.equal(frames.length, 2, 'do not resubmit a duplicate video timestamp');
+});
+
+test('start and frame transfer errors release resources and allow explicit retry', async t => {
+  const { inference, workers, clock, video, frames, errors } = harness(t);
+  clock.throwOn = 'prepare';
+  await assert.rejects(inference.prepare(true));
+  assert.equal(workers[0].terminations, 1);
+  clock.throwOn = 'frame';
+  const init = inference.prepare(true);
+  workers.at(-1).ready();
+  await init;
+  inference.configure(config());
+  assert.throws(() => inference.process(video, 0), /transfer/);
+  assert.equal(frames[0].closes, 1);
+  workers.at(-1).onmessageerror();
+  assert.equal(errors.at(-1), 'tracking-error');
+  assert.equal(workers.at(-1).terminations, 1);
+});
+
+test('overlapping permissions and a stop during model loading release both cameras and cancel all callbacks', async t => {
+  const h = harness(t);
+  const requests = [];
+  h.media.getUserMedia = () => new Promise(resolve => requests.push(resolve));
+  const old = h.camera.configure('face', { startCamera: true, deviceId: 'A' });
+  const newer = h.camera.configure('upper', { startCamera: true, deviceId: 'B' });
+  const first = fakeStream(), second = fakeStream();
+  requests[1](second);
+  await h.flush();
+  requests[0](first);
+  await old;
+  assert.equal(first.track.stops, 1);
+  assert.equal(h.video.srcObject, second);
+  h.camera.stop();
+  assert.equal(second.track.stops, 1);
+  assert.equal(h.video.srcObject, null);
+  assert.equal(h.workers[0].terminations, 1);
+  h.workers[0].ready();
+  await newer;
+  assert.deepEqual(h.reports.filter(([event]) => event === 'camera-started'), []);
+});
+
+test('loss during preparation tears down capture immediately, warm configuration failure is recoverable', async t => {
+  const h = harness(t);
+  const init = h.camera.configure('full', { startCamera: true });
+  await h.flush();
+  h.streams[0].track.dispatchEvent(new Event('ended'));
+  assert.equal(h.streams[0].track.stops, 1);
+  assert.equal(h.reports.at(-1)[1], 'camera-ended');
+  await init;
+  await h.start('upper');
+  h.clock.throwOn = 'configure';
+  await h.camera.configure('face', { startCamera: true, deviceId: 'camera-1' });
+  assert.equal(h.reports.at(-1)[0], 'camera-error');
+  assert.equal(h.video.srcObject, null);
+  h.clock.throwOn = '';
+  await h.start();
+  assert.equal(h.reports.at(-1)[0], 'camera-started');
+});
+
+test('a startup timeout stops the camera and worker once, no retry until a manual reconnect', async t => {
+  const h = harness(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const boot = h.camera.configure('upper', { startCamera: true });
+  await h.flush();
+  t.mock.timers.tick(19_999);
+  assert.equal(h.streams[0].track.stops, 0);
+  t.mock.timers.tick(1);
+  await boot;
+  assert.equal(h.streams[0].track.stops, 1);
+  assert.equal(h.workers[0].terminations, 1);
+  assert.equal(h.reports.at(-1)[1], 'camera-start-timeout');
+  h.workers[0].ready();
+  h.streams[0].track.dispatchEvent(new Event('ended'));
+  await h.camera.configure('upper', {});
+  t.mock.timers.tick(40_000);
+  assert.equal(h.reports.length, 1);
+  assert.equal(h.workers.length, 1);
+  assert.equal(h.streams.length, 1);
+  await h.start('upper');
+  assert.equal(h.workers.length, 2);
+  assert.equal(h.reports.at(-1)[0], 'camera-started');
+});
+
+test('worker crash freezes the last good sample, stale callbacks never operate on a new stream', async t => {
+  const h = harness(t);
+  await h.start();
+  const first = h.workers[0];
+  h.video.tick();
+  first.result(first.last('frame'), sample(7));
+  const staleCallback = [...h.callbacks.values()][0];
+  const staleError = first.onerror;
+  h.video.tick();
+  first.onerror();
+  assert.equal(h.streams[0].track.stops, 1);
+  assert.equal(h.video.srcObject, null);
+  assert.equal(h.camera.sample().ParamAngleX, 7);
+  assert.equal(h.reports.at(-1)[1], 'tracking-error');
+  assert.equal(h.camera.mode, 'face');
+  await h.start('full');
+  staleCallback(h.clock.now, { presentedFrames: 999 });
+  staleError();
+  assert.equal(h.callbacks.size, 1);
+  assert.equal(h.workers.at(-1).last('frame'), undefined);
+  assert.equal(h.streams[1].track.stops, 0);
+  assert.equal(h.camera.sample().ParamAngleX, undefined);
+  assert.equal(h.reports.at(-1)[0], 'camera-started');
+});
+
+test('a wedged worker stays latched until manual rearm and cannot keep the new camera busy', async t => {
+  const h = harness(t);
+  await h.start();
+  const first = h.workers[0];
+  h.video.tick();
+  first.result(first.last('frame'), sample(8));
+  h.video.tick();
+  const stuck = first.last('frame');
+  h.video.tick(1700);
+  assert.deepEqual(h.camera.data.status(h.clock.now).rearm, ['frame', 'face']);
+  assert.equal(h.camera.sample().ParamAngleX, 8);
+  assert.equal(h.streams.length, 1);
+  assert.equal(h.workers.length, 1);
+  await h.start();
+  assert.equal(first.terminations, 1);
+  assert.equal(h.streams[0].track.stops, 1);
+  h.video.tick();
+  const next = h.workers[1];
+  first.result(stuck, sample(-30));
+  assert.equal(h.camera.sample().ParamAngleX, undefined);
+  next.result(next.last('frame'), sample(5));
+  assert.equal(h.camera.sample().ParamAngleX, 5);
+  h.camera.stop();
+  h.video.tick();
+  assert.equal(h.camera.sample(), undefined);
+});
+
+test('camera modes share capture, calibration goes to the current source only, switching cameras clears neutral offsets', async t => {
+  const h = harness(t);
+  await h.start();
+  const worker = h.workers[0];
+  assert.equal(worker.last('configure').newSource, true);
+  h.video.tick();
+  worker.result(worker.last('frame'));
+  await h.camera.configure('face', { calibrate: true, deviceId: 'camera-2' });
+  assert.equal(worker.last('calibrate'), undefined);
+  assert.match(h.reports.at(-1)[2].warning, /calibration-unavailable/);
+  await h.camera.configure('face', { calibrate: true });
+  assert.equal(worker.last('calibrate').revision, worker.last('configure').revision);
+  await h.start('upper');
+  assert.equal(worker.last('configure').newSource, false);
+  assert.equal(h.streams.length, 1);
+  await h.start('full', 'camera-2');
+  assert.equal(h.streams[0].track.stops, 1);
+  assert.equal(worker.last('configure').newSource, true);
+  await h.camera.configure('full', { calibrate: true });
+  assert.equal(worker.messages.filter(m => m.type === 'calibrate').length, 1);
+});
+
+test('without worker support the main thread also clears offsets on source change and stops if body models are missing', async t => {
+  const h = harness(t);
+  // Use the same StageCamera path as a browser with no transferable frames.
+  Object.defineProperty(globalThis, 'VideoFrame', { configurable: true, value: undefined });
+  const reports = [];
+  const camera = new StageCamera(h.video, (...args) => reports.push(args));
+  const tracker = camera.tracker;
+  t.mock.method(tracker, 'prepareModels', async () => {});
+  try {
+    await camera.configure('face', { startCamera: true, deviceId: 'A' });
+    tracker.lastRawPose.yaw = 22;
+    tracker.calibrateNeutral();
+    await camera.configure('face', { startCamera: true, deviceId: 'A' });
+    assert.equal(tracker.calibration.yaw, 22);
+    await camera.configure('face', { startCamera: true, deviceId: 'B' });
+    assert.equal(tracker.calibration.yaw, 0);
+    assert.equal(tracker.lastRawPose.yaw, 0);
+    await camera.configure('full', { startCamera: true, deviceId: 'B' });
+    assert.equal(reports.at(-1)[1], 'body-model-unavailable');
+    assert.equal(h.workers.length, 0);
+    assert.equal(h.video.srcObject, null);
+    assert.equal(tracker.isRunning(), false);
+  } finally { camera.dispose(); }
+});
+
+test('worker releases stale, failed and successful frames exactly once, including obsolete revisions', async t => {
+  const out = [];
+  replace(t, 'self', { postMessage: msg => out.push(msg) });
+  t.mock.method(console, 'error', () => {});
+  const prototype = FullBodyMocapTracker.prototype;
+  const prepare = t.mock.method(prototype, 'prepareFrameAnalysis', async function () { this.running = true; });
+  const step = t.mock.method(prototype, 'step', () => ({ measurements: sample() }));
+  const calibrate = t.mock.method(prototype, 'calibrateNeutral', () => {});
+  await import('../src/engine/stageInference.worker.ts?test=frame-ownership');
+  const send = data => self.onmessage({ data });
+  await send({ type: 'prepare', base: 'http://127.0.0.1:5173/', cpuOnly: true });
+  assert.equal(prepare.mock.callCount(), 1);
+  await send({ type: 'configure', config: config(), revision: 2, newSource: true });
+  await send({ type: 'configure', config: config(true), revision: 1, newSource: false });
+  await send({ type: 'calibrate', revision: 1 });
+  await send({ type: 'calibrate', revision: 2 });
+  assert.equal(calibrate.mock.callCount(), 1);
+  for (const [revision, type] of [[1, 'result'], [2, 'result'], [2, 'error']]) {
+    if (type === 'error') step.mock.mockImplementation(() => { throw Error('analysis failed'); });
+    let closes = 0;
+    await send({ type: 'frame', frame: { close: () => closes++ }, at: 40, revision });
+    assert.equal(closes, 1);
+    assert.equal(out.at(-1).type, type);
+    assert.equal(out.at(-1).revision, revision);
+    assert.equal(out.at(-1).at, 40);
+  }
+  assert.equal(step.mock.callCount(), 2);
+  await send({ type: 'configure', config: config(true), revision: 3, newSource: false });
+  assert.deepEqual(out.at(-1), { type: 'error', reason: 'body-model-unavailable', revision: 3 });
+  await send({ type: 'calibrate', revision: 3 });
+  assert.equal(calibrate.mock.callCount(), 1);
+});
+
+test('a fresh source resets raw and calibrated pose without erasing calibration on a mode change', () => {
+  const tracker = new FullBodyMocapTracker();
+  tracker.running = true;
+  const initial = { ...tracker.calibration };
+  tracker.lastRawPose.yaw = 18;
+  tracker.lastRawPose.ankleLY = .78;
+  tracker.calibrateNeutral();
+  tracker.lastRawPose.ankleLY = .08;
+  assert.equal(tracker.resetProjectionMode('upper', false), true);
+  tracker.calibrateNeutral();
+  assert.equal(tracker.calibration.ankleLY, .78);
+  assert.equal(tracker.calibration.yaw, 18);
+  assert.equal(tracker.resetProjectionMode('full', false, true), true);
+  assert.deepEqual(tracker.calibration, initial);
+  assert.deepEqual(tracker.lastRawPose, initial);
+});
+
+test('upper-body calibration cannot copy guessed ankles into future full-body mapping', () => {
+  const tracker = new FullBodyMocapTracker();
+  const landmarks = Array.from({ length: 33 }, () => ({ x: .5, y: .5, z: 0, visibility: 1 }));
+  landmarks[27].y = .11;
+  landmarks[28].y = .13;
+  tracker.faceLandmarker = { detectForVideo: () => null };
+  tracker.poseLandmarker = { detectForVideo: () => ({ landmarks: [landmarks] }) };
+  tracker.gestureRecognizer = { recognizeForVideo: () => null };
+  tracker.running = true;
+  tracker.lastRawPose.ankleLY = .81;
+  tracker.lastRawPose.ankleRY = .82;
+  tracker.calibrateNeutral();
+  tracker.resetProjectionMode('upper', true);
+  const { measurements } = tracker.step({ ...config(true), poseMode: 'upper' }, {
+    manualProjection: true, frame: { timestamp: 30_000, displayWidth: 1280, displayHeight: 720 },
+  });
+  assert.equal(measurements.pose, true);
+  assert.equal(measurements.params.ParamLegL, undefined);
+  tracker.calibrateNeutral();
+  tracker.resetProjectionMode('full', true);
+  assert.equal(tracker.calibration.ankleLY, .81);
+  assert.equal(tracker.calibration.ankleRY, .82);
+});

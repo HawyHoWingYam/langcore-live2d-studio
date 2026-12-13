@@ -72,6 +72,11 @@ export interface FullBodyStepResult {
   };
 }
 
+const neutralPose = {
+  yaw: 0, pitch: 0, roll: 0, mouthOpen: 0, gazeX: 0, gazeY: 0, blinkL: 0, blinkR: 0,
+  shoulderY: 0.56, hipY: 0.82, ankleLY: 0.94, ankleRY: 0.94, bodyRoll: 0, bodyPitch: 0,
+};
+
 /**
  * Unified 100% offline local MediaPipe 4-in-1 Mocap Tracker:
  * - FaceLandmarker (ARKit 52, 30fps)
@@ -101,39 +106,8 @@ export class FullBodyMocapTracker {
   private lowFpsSinceMs = 0;
   private degradedLevel: 'none' | 'pose_off' | 'hand_throttled' | 'face_only' = 'none';
 
-  private calibration = {
-    yaw: 0,
-    pitch: 0,
-    roll: 0,
-    mouthOpen: 0,
-    gazeX: 0,
-    gazeY: 0,
-    blinkL: 0,
-    blinkR: 0,
-    shoulderY: 0.56,
-    hipY: 0.82,
-    ankleLY: 0.94,
-    ankleRY: 0.94,
-    bodyRoll: 0,
-    bodyPitch: 0,
-  };
-
-  private lastRawPose = {
-    yaw: 0,
-    pitch: 0,
-    roll: 0,
-    mouthOpen: 0,
-    gazeX: 0,
-    gazeY: 0,
-    blinkL: 0,
-    blinkR: 0,
-    shoulderY: 0.56,
-    hipY: 0.82,
-    ankleLY: 0.94,
-    ankleRY: 0.94,
-    bodyRoll: 0,
-    bodyPitch: 0,
-  };
+  private calibration = { ...neutralPose };
+  private lastRawPose = { ...neutralPose };
 
   private filters = new Map<ParamId, OneEuroFilter>();
   private smoothed: Partial<ParamValues> = {};
@@ -154,7 +128,7 @@ export class FullBodyMocapTracker {
     videoEl: HTMLVideoElement,
     unsupportedMessage = 'Camera access is unavailable.',
     poseMode: 'full' | 'upper' = 'full',
-    options: { deviceId?: string; faceOnly?: boolean; requireBody?: boolean; cpuOnly?: boolean } = {}
+    options: { deviceId?: string; faceOnly?: boolean; requireBody?: boolean; cpuOnly?: boolean; captureOnly?: boolean } = {}
   ): Promise<void> {
     this.stop();
     const session = this.sessionSeq;
@@ -189,94 +163,8 @@ export class FullBodyMocapTracker {
       await this.attachVideo(this.video);
       if (session !== this.sessionSeq) return;
 
-      const vision = await import('@mediapipe/tasks-vision');
+      if (!options.captureOnly) await this.prepareModels(session, options);
       if (session !== this.sessionSeq) return;
-      const fileset = await vision.FilesetResolver.forVisionTasks(WASM_LOCAL);
-      if (session !== this.sessionSeq) return;
-
-      // 1. FaceLandmarker (required core; assign to local first to prevent GPU/WASM leaks on overlapping start())
-      if (!this.faceLandmarker) {
-        const makeFace = (delegate: 'GPU' | 'CPU') =>
-          vision.FaceLandmarker.createFromOptions(fileset, {
-            baseOptions: { modelAssetPath: FACE_MODEL_LOCAL, delegate },
-            outputFaceBlendshapes: true,
-            outputFacialTransformationMatrixes: true,
-            runningMode: 'VIDEO',
-            numFaces: 1,
-          });
-        let inst: FaceLandmarker;
-        try {
-          inst = await makeFace(options.cpuOnly ? 'CPU' : 'GPU');
-        } catch {
-          if (session !== this.sessionSeq) return;
-          if (options.cpuOnly) throw new Error('CPU FaceLandmarker unavailable');
-          inst = await makeFace('CPU');
-        }
-        if (session !== this.sessionSeq) {
-          inst.close();
-          return;
-        }
-        this.faceLandmarker = inst;
-      }
-      if (session !== this.sessionSeq) return;
-
-      // 2. GestureRecognizer (dual hands + built-in gesture classification — optional graceful degrade)
-      if (!options.faceOnly && !this.gestureRecognizer) {
-        const makeGesture = (delegate: 'GPU' | 'CPU') =>
-          vision.GestureRecognizer.createFromOptions(fileset, {
-            baseOptions: { modelAssetPath: GESTURE_MODEL_LOCAL, delegate },
-            runningMode: 'VIDEO',
-            numHands: 2,
-          });
-        let inst: GestureRecognizer | null = null;
-        try {
-          inst = await makeGesture(options.cpuOnly ? 'CPU' : 'GPU');
-        } catch {
-          try {
-            if (session !== this.sessionSeq) return;
-            if (!options.cpuOnly) inst = await makeGesture('CPU');
-          } catch {
-            inst = null;
-          }
-        }
-        if (session !== this.sessionSeq) {
-          inst?.close();
-          return;
-        }
-        this.gestureRecognizer = inst;
-      }
-      if (session !== this.sessionSeq) return;
-
-      // 3. PoseLandmarker Lite (full/upper body — optional graceful degrade)
-      if (!options.faceOnly && !this.poseLandmarker) {
-        const makePose = (delegate: 'GPU' | 'CPU') =>
-          vision.PoseLandmarker.createFromOptions(fileset, {
-            baseOptions: { modelAssetPath: POSE_MODEL_LOCAL, delegate },
-            runningMode: 'VIDEO',
-            numPoses: 1,
-          });
-        let inst: PoseLandmarker | null = null;
-        try {
-          inst = await makePose(options.cpuOnly ? 'CPU' : 'GPU');
-        } catch {
-          try {
-            if (session !== this.sessionSeq) return;
-            if (!options.cpuOnly) inst = await makePose('CPU');
-          } catch {
-            inst = null;
-          }
-        }
-        if (session !== this.sessionSeq) {
-          inst?.close();
-          return;
-        }
-        this.poseLandmarker = inst;
-      }
-      if (session !== this.sessionSeq) return;
-
-      if (options.requireBody && (!this.poseLandmarker || !this.gestureRecognizer)) {
-        throw new Error('Selected tracking models unavailable');
-      }
       this.running = true;
       this.lastStepMs = performance.now();
       this.fpsTimestamp = this.lastStepMs;
@@ -288,6 +176,117 @@ export class FullBodyMocapTracker {
       this.stop();
       throw err;
     }
+  }
+
+  private async prepareModels(
+    session: number, options: { faceOnly?: boolean; requireBody?: boolean; cpuOnly?: boolean }, base?: string,
+  ) {
+    const asset = (file: string) => base ? new URL(file, base).href : file;
+    const vision = await import('@mediapipe/tasks-vision');
+    if (session !== this.sessionSeq) return;
+    const fileset = await vision.FilesetResolver.forVisionTasks(asset(WASM_LOCAL), Boolean(base));
+    if (session !== this.sessionSeq) return;
+    // The module loader registers ModuleFactory as a one-shot side effect.
+    // Module workers otherwise reuse the first import after that factory has
+    // been consumed. The WASM binary stays shared and locally cacheable.
+    const loader = (task: string, delegate: string) => !base ? fileset : {
+      ...fileset, wasmLoaderPath: fileset.wasmLoaderPath + '?task=' + task + '-' + delegate,
+    };
+
+    // 1. FaceLandmarker (required core; assign to local first to prevent GPU/WASM leaks on overlapping start())
+    if (!this.faceLandmarker) {
+      const makeFace = (delegate: 'GPU' | 'CPU') =>
+        vision.FaceLandmarker.createFromOptions(loader('face', delegate), {
+          baseOptions: { modelAssetPath: asset(FACE_MODEL_LOCAL), delegate },
+          outputFaceBlendshapes: true,
+          outputFacialTransformationMatrixes: true,
+          runningMode: 'VIDEO',
+          numFaces: 1,
+        });
+      let inst: FaceLandmarker;
+      try {
+        inst = await makeFace(options.cpuOnly ? 'CPU' : 'GPU');
+      } catch {
+        if (session !== this.sessionSeq) return;
+        if (options.cpuOnly) throw new Error('CPU FaceLandmarker unavailable');
+        inst = await makeFace('CPU');
+      }
+      if (session !== this.sessionSeq) {
+        inst.close();
+        return;
+      }
+      this.faceLandmarker = inst;
+    }
+    if (session !== this.sessionSeq) return;
+
+    // 2. GestureRecognizer (dual hands + built-in gesture classification — optional graceful degrade)
+    if (!options.faceOnly && !this.gestureRecognizer) {
+      const makeGesture = (delegate: 'GPU' | 'CPU') =>
+        vision.GestureRecognizer.createFromOptions(loader('hands', delegate), {
+          baseOptions: { modelAssetPath: asset(GESTURE_MODEL_LOCAL), delegate },
+          runningMode: 'VIDEO',
+          numHands: 2,
+        });
+      let inst: GestureRecognizer | null = null;
+      try {
+        inst = await makeGesture(options.cpuOnly ? 'CPU' : 'GPU');
+      } catch {
+        try {
+          if (session !== this.sessionSeq) return;
+          if (!options.cpuOnly) inst = await makeGesture('CPU');
+        } catch {
+          inst = null;
+        }
+      }
+      if (session !== this.sessionSeq) {
+        inst?.close();
+        return;
+      }
+      this.gestureRecognizer = inst;
+    }
+    if (session !== this.sessionSeq) return;
+
+    // 3. PoseLandmarker Lite (full/upper body — optional graceful degrade)
+    if (!options.faceOnly && !this.poseLandmarker) {
+      const makePose = (delegate: 'GPU' | 'CPU') =>
+        vision.PoseLandmarker.createFromOptions(loader('pose', delegate), {
+          baseOptions: { modelAssetPath: asset(POSE_MODEL_LOCAL), delegate },
+          runningMode: 'VIDEO',
+          numPoses: 1,
+        });
+      let inst: PoseLandmarker | null = null;
+      try {
+        inst = await makePose(options.cpuOnly ? 'CPU' : 'GPU');
+      } catch {
+        try {
+          if (session !== this.sessionSeq) return;
+          if (!options.cpuOnly) inst = await makePose('CPU');
+        } catch {
+          inst = null;
+        }
+      }
+      if (session !== this.sessionSeq) {
+        inst?.close();
+        return;
+      }
+      this.poseLandmarker = inst;
+    }
+    if (session !== this.sessionSeq) return;
+
+    if (options.requireBody && (!this.poseLandmarker || !this.gestureRecognizer)) {
+      throw new Error('Selected tracking models unavailable');
+    }
+  }
+
+  /** A projection worker gets transferred frames only. It never opens a source. */
+  public async prepareFrameAnalysis(base: string, cpuOnly: boolean) {
+    this.stop();
+    const session = this.sessionSeq;
+    await this.prepareModels(session, { cpuOnly }, base);
+    if (session !== this.sessionSeq) return;
+    this.running = true;
+    this.lastStepMs = this.fpsTimestamp = performance.now();
+    this.totalFrames = this.frameCounter = this.currentFps = 0;
   }
 
   public async attachVideo(videoEl: HTMLVideoElement): Promise<void> {
@@ -362,7 +361,11 @@ export class FullBodyMocapTracker {
   }
 
   /** Switching mapping on a live projection does not need another device open. */
-  public resetProjectionMode(mode: 'full' | 'upper', requireBody: boolean): boolean {
+  public resetProjectionMode(mode: 'full' | 'upper', requireBody: boolean, newSource = false): boolean {
+    // Calibration belongs to one physical stream. A different mapping of
+    // that stream keeps its neutral values, never old uncalibrated limbs.
+    if (newSource) this.calibration = { ...neutralPose };
+    this.lastRawPose = { ...this.calibration };
     if (!this.running || (requireBody && (!this.poseLandmarker || !this.gestureRecognizer))) return false;
     this.activePoseMode = mode;
     this.groovePhase = 0;
@@ -398,9 +401,11 @@ export class FullBodyMocapTracker {
 
   public step(
     config: FaceTrackingConfig,
-    options?: { petEyeCompensation?: boolean; availableParts?: ReadonlySet<string>; manualProjection?: boolean }
+    options?: { petEyeCompensation?: boolean; availableParts?: ReadonlySet<string>; manualProjection?: boolean;
+      frame?: VideoFrame }
   ): FullBodyStepResult {
-    if (!this.running || !this.video || !this.faceLandmarker || this.video.readyState < 2) {
+    const input = options?.frame ?? this.video;
+    if (!this.running || !input || !this.faceLandmarker || ('readyState' in input && input.readyState < 2)) {
       return {
         params: null,
         decision: null,
@@ -425,7 +430,10 @@ export class FullBodyMocapTracker {
     }
 
     const now = performance.now();
-    if (this.video.currentTime === this.lastVideoTime) {
+    const time = 'timestamp' in input ? input.timestamp / 1e6 : input.currentTime;
+    const hasSize = 'displayWidth' in input ? input.displayWidth > 0 && input.displayHeight > 0
+      : input.videoWidth > 0 && input.videoHeight > 0;
+    if (time === this.lastVideoTime) {
       return {
         params: options?.manualProjection ? null : Object.keys(this.smoothed).length ? this.smoothed : null,
         decision: null,
@@ -451,7 +459,7 @@ export class FullBodyMocapTracker {
 
     const dt = Math.min(Math.max((now - this.lastStepMs) / 1000, 0.004), 0.1);
     this.lastStepMs = now;
-    this.lastVideoTime = this.video.currentTime;
+    this.lastVideoTime = time;
     this.frameCounter++;
     this.totalFrames++;
     if (now - this.fpsTimestamp >= 1000) {
@@ -482,8 +490,8 @@ export class FullBodyMocapTracker {
     // --- 1. FaceLandmarker (every frame, wrapped safely against transient 0x0 video frames) ---
     let faceResult: ReturnType<FaceLandmarker['detectForVideo']> | null = null;
     try {
-      if (this.video.videoWidth > 0 && this.video.videoHeight > 0) {
-        faceResult = this.faceLandmarker.detectForVideo(this.video, detectTs);
+      if (hasSize) {
+        faceResult = this.faceLandmarker.detectForVideo(input, detectTs);
       }
     } catch {
       faceResult = null;
@@ -641,8 +649,8 @@ export class FullBodyMocapTracker {
     if (allowHand && this.totalFrames % handInterval === 0) {
       let gRes: ReturnType<GestureRecognizer['recognizeForVideo']> | null = null;
       try {
-        if (this.video.videoWidth > 0 && this.video.videoHeight > 0) {
-          gRes = this.gestureRecognizer!.recognizeForVideo(this.video, detectTs);
+        if (hasSize) {
+          gRes = this.gestureRecognizer!.recognizeForVideo(input, detectTs);
         }
       } catch {
         gRes = null;
@@ -693,8 +701,8 @@ export class FullBodyMocapTracker {
     if (allowPose && this.totalFrames % 2 === 1) {
       let pRes: ReturnType<PoseLandmarker['detectForVideo']> | null = null;
       try {
-        if (this.video.videoWidth > 0 && this.video.videoHeight > 0) {
-          pRes = this.poseLandmarker!.detectForVideo(this.video, detectTs);
+        if (hasSize) {
+          pRes = this.poseLandmarker!.detectForVideo(input, detectTs);
         }
       } catch {
         pRes = null;
@@ -730,8 +738,8 @@ export class FullBodyMocapTracker {
 
         this.lastRawPose.shoulderY = shMidY;
         this.lastRawPose.hipY = hipMidY;
-        this.lastRawPose.ankleLY = lAnkle.y;
-        this.lastRawPose.ankleRY = rAnkle.y;
+        if (!manual || (config.poseMode === 'full' && visible(27))) this.lastRawPose.ankleLY = lAnkle.y;
+        if (!manual || (config.poseMode === 'full' && visible(28))) this.lastRawPose.ankleRY = rAnkle.y;
         this.lastRawPose.bodyRoll = normRoll;
         this.lastRawPose.bodyPitch = rawPitch;
 

@@ -1,6 +1,7 @@
 import { createDefaultTrackingConfig, type ParamValues, type ParamId } from '../types/live2d.ts';
 import { FullBodyMocapTracker, type FullBodyStepResult } from './fullBodyMocap.ts';
 
+import { ProjectionInference } from './projectionInference.ts';
 import { usesCamera, type StageMode } from './stagePerformance.ts';
 
 const STALE_MS = 250;
@@ -141,6 +142,7 @@ export type CameraReport = (status: string, detail?: string, tracking?: ReturnTy
 // preview, no persisted state or camera reconnect may initiate capture.
 export class StageCamera {
   private tracker = new FullBodyMocapTracker();
+  private inference: ProjectionInference | null = null;
   private cfg = createDefaultTrackingConfig();
   private data: StageObservations | null = null;
   private mode: StageMode = 'auto';
@@ -154,15 +156,24 @@ export class StageCamera {
   private reportTimer: ReturnType<typeof setInterval> | null = null;
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
   private nextVideoFrame: number | null = null;
+  private removeEnded: (() => void) | null = null;
 
   constructor(video: HTMLVideoElement, report: CameraReport, cpuOnly = false) {
     this.video = video;
     this.report = report;
     this.cpuOnly = cpuOnly;
+    if (typeof Worker !== 'undefined' && typeof VideoFrame !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
+      this.inference = new ProjectionInference(
+        reason => { if (this.pending || this.tracker.isRunning()) this.fault(reason); },
+        (sample, fps, dropped) => this.data?.record(sample, fps, performance.now(), dropped),
+      );
+    }
   }
 
   stop(retain = false) {
     this.epoch++;
+    this.removeEnded?.();
+    this.removeEnded = null;
     if (this.nextVideoFrame !== null) this.video.cancelVideoFrameCallback(this.nextVideoFrame);
     this.nextVideoFrame = null;
     if (this.startupTimer !== null) clearTimeout(this.startupTimer);
@@ -170,6 +181,7 @@ export class StageCamera {
     this.startupTimer = this.reportTimer = null;
     const active = this.pending || this.tracker.isRunning() || this.faulted;
     this.pending = false;
+    this.inference?.stop();
     this.tracker.stop();
     if (!retain) {
       this.data = null;
@@ -179,6 +191,7 @@ export class StageCamera {
   }
 
   private fault(reason: string) {
+    if (reason === 'camera-start-timeout' || reason === 'tracking-error') this.inference?.dispose();
     this.stop(true);
     this.faulted = true;
     this.report('camera-error', reason, this.data?.status(performance.now()));
@@ -191,11 +204,19 @@ export class StageCamera {
       this.stop();
       return;
     }
-    if (command.calibrate && this.tracker.isRunning() && this.data) {
+    if (command.calibrate && !changed && !command.startCamera && this.tracker.isRunning() && this.data) {
       const state = this.data.status(performance.now());
-      if (state.face && !state.rearm.length && (mode === 'face' || state.pose) &&
-          (mode !== 'full' || (state.leftFoot && state.rightFoot))) this.tracker.calibrateNeutral();
-      else this.report('tracking', undefined, { ...state, warning: 'calibration-unavailable,' + state.warning });
+      const sameSource = !('deviceId' in command) || command.deviceId === this.deviceId;
+      if (sameSource && state.face && !state.rearm.length && (mode === 'face' || state.pose) &&
+          (mode !== 'full' || (state.leftFoot && state.rightFoot))) {
+        try {
+          if (this.inference) this.inference.calibrate();
+          else this.tracker.calibrateNeutral();
+        } catch { return this.fault('tracking-error'); }
+      }
+      else this.report('tracking', undefined, {
+        ...state, warning: ['calibration-unavailable', state.warning].filter(Boolean).join(','),
+      });
     }
     if (command.startCamera !== true && !changed) return;
     const faceOnly = mode === 'face';
@@ -207,8 +228,12 @@ export class StageCamera {
     // An explicit reconnect without an ID selects the system default, even
     // when the previous stream was pinned to a named camera.
     const requestedDevice = command.startCamera ? command.deviceId : this.deviceId;
-    if (this.tracker.isRunning() && requestedDevice === this.deviceId) {
-      if (!this.tracker.resetProjectionMode(this.cfg.poseMode, !faceOnly)) return this.fault('body-model-unavailable');
+    const restart = command.startCamera && this.data?.status(performance.now()).rearm.includes('frame');
+    if (!restart && !this.pending && this.tracker.isRunning() && requestedDevice === this.deviceId) {
+      try {
+        if (this.inference) this.inference.configure(this.cfg);
+        else if (!this.tracker.resetProjectionMode(this.cfg.poseMode, !faceOnly)) return this.fault('body-model-unavailable');
+      } catch { return this.fault('tracking-error'); }
       this.data = new StageObservations(mode, performance.now());
       this.report('camera-started');
       return;
@@ -224,19 +249,34 @@ export class StageCamera {
     try {
       // One 720p stream for the three profiles. Unselected detectors never run.
       await this.tracker.start(this.video, 'Camera unavailable', 'full',
-        { requireBody: !faceOnly, deviceId: command.deviceId, cpuOnly: this.cpuOnly });
+        { requireBody: !faceOnly, deviceId: command.deviceId, cpuOnly: this.cpuOnly, captureOnly: !!this.inference });
       if (epoch !== this.epoch || !this.tracker.isRunning()) return;
-      this.tracker.resetProjectionMode(this.cfg.poseMode, !faceOnly);
-      if (this.startupTimer !== null) clearTimeout(this.startupTimer);
-      this.pending = false;
-      this.data = new StageObservations(mode, performance.now());
       const stream = this.video.srcObject as MediaStream | null;
       const track = stream?.getVideoTracks()[0];
       if (!track || track.readyState === 'ended') return this.fault('camera-ended');
-      track.addEventListener('ended', () => {
+      const ended = () => {
         if (epoch === this.epoch) this.fault('camera-ended');
-      }, { once: true });
+      };
+      this.removeEnded = () => track.removeEventListener?.('ended', ended);
+      track.addEventListener('ended', ended, { once: true });
+      if (this.inference) {
+        try {
+          await this.inference.prepare(this.cpuOnly);
+          if (epoch !== this.epoch || !this.tracker.isRunning()) return;
+          this.inference.configure(this.cfg);
+        } catch {
+          if (epoch === this.epoch) this.fault('tracking-error');
+          return;
+        }
+      } else if (!this.tracker.resetProjectionMode(this.cfg.poseMode, !faceOnly, true)) {
+        return this.fault('body-model-unavailable');
+      }
+      if (this.startupTimer !== null) clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+      this.pending = false;
+      this.data = new StageObservations(mode, performance.now());
       this.report('camera-started');
+      if (epoch !== this.epoch) return;
       // Decode once per presented video frame. The display's RAF may run
       // faster, or stop when covered by a movie or the lottery animation.
       if (this.video.requestVideoFrameCallback) {
@@ -261,6 +301,10 @@ export class StageCamera {
   private measure(missed: number) {
     if (this.data && this.tracker.isRunning()) {
       try {
+        if (this.inference) {
+          this.inference.process(this.video, missed);
+          return;
+        }
         const result = this.tracker.step(this.cfg, { manualProjection: true, petEyeCompensation: true });
         if (result.measurements)
           this.data.record(result.measurements, result.telemetry.fps, performance.now(), missed);
@@ -277,6 +321,7 @@ export class StageCamera {
 
   dispose() {
     this.stop();
+    this.inference?.dispose();
     this.tracker.dispose();
   }
 }
