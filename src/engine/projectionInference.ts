@@ -168,6 +168,7 @@ export class ParallelProjectionInference {
   private hand: ProjectionInference;
   private pose: ProjectionInference;
   private body = false;
+  private preparation = 0;
   private turn = 0;
   private lastTime = -1;
   private fps = 0;
@@ -186,7 +187,15 @@ export class ParallelProjectionInference {
   }
 
   async prepare(cpuOnly: boolean) {
-    await Promise.all([this.face.prepare(cpuOnly), this.hand.prepare(cpuOnly), this.pose.prepare(cpuOnly)]);
+    // A simultaneous first compilation of all three graphs can starve
+    // the live audio worker. Stagger initialization only. After preparation,
+    // the three independent slots still process their frames in parallel.
+    const generation = this.preparation;
+    for (const detector of [this.face, this.hand, this.pose]) {
+      if (generation !== this.preparation) throw new Error('Tracking preparation cancelled');
+      await detector.prepare(cpuOnly);
+    }
+    if (generation !== this.preparation) throw new Error('Tracking preparation cancelled');
   }
 
   configure(config: FaceTrackingConfig) {
@@ -224,6 +233,7 @@ export class ParallelProjectionInference {
   }
 
   stop() {
+    ++this.preparation;
     this.face.stop();
     this.hand.stop();
     this.pose.stop();
@@ -231,6 +241,7 @@ export class ParallelProjectionInference {
   }
 
   dispose() {
+    ++this.preparation;
     this.face.dispose();
     this.hand.dispose();
     this.pose.dispose();

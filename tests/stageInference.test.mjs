@@ -115,8 +115,12 @@ function harness(t, parallel = false) {
   async function start(mode = 'face', deviceId = 'camera-1') {
     const boot = camera.configure(mode, { startCamera: true, deviceId });
     await flush();
-    if (parallel) workers.slice(-3).forEach(worker => worker.ready());
-    else workers.at(-1)?.ready();
+    if (parallel) {
+      for (let i = 0; i < 3; i++) {
+        workers.at(-1)?.ready();
+        await flush();
+      }
+    } else workers.at(-1)?.ready();
     await boot;
   }
   return { workers, streams, frames, reports, errors, samples, video, clock, camera, inference, media, callbacks, start, flush };
@@ -585,6 +589,38 @@ test('upper-body calibration cannot copy guessed ankles into future full-body ma
   tracker.resetProjectionMode('full', true);
   assert.equal(tracker.calibration.ankleLY, .81);
   assert.equal(tracker.calibration.ankleRY, .82);
+});
+
+test('graph startup staggers compilation, reuses idle workers and cannot resume after a stop', async t => {
+  const h = harness(t, true);
+  const first = h.camera.preload();
+  const concurrent = h.camera.preload();
+  assert.equal(h.workers.length, 1);
+  assert.equal(h.workers[0].last('prepare').detector, 'face');
+  h.workers[0].ready();
+  await h.flush();
+  assert.equal(h.workers.length, 2);
+  const stale = h.workers[1];
+  assert.equal(stale.last('prepare').detector, 'hand');
+  h.camera.stop();
+  stale.ready();
+  assert.equal(await first, 'cancelled');
+  assert.equal(await concurrent, 'cancelled');
+  assert.equal(h.workers.length, 2);
+  assert.equal(stale.terminations, 1);
+  const retry = h.camera.preload();
+  await h.flush();
+  assert.equal(h.workers.length, 3);
+  h.workers[2].ready();
+  await h.flush();
+  assert.equal(h.workers.length, 4);
+  assert.equal(h.workers[3].last('prepare').detector, 'pose');
+  h.workers[3].ready();
+  assert.equal(await retry, 'ready');
+  assert.equal(h.streams.length, 0);
+  await h.start('full');
+  assert.equal(h.streams.length, 1);
+  assert.equal(h.workers.length, 4);
 });
 
 test('parallel CPU slots isolate a slow hand or body result from consecutive blinks', async t => {
