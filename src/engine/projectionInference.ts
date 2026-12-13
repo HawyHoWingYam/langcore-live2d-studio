@@ -1,5 +1,5 @@
 import type { FaceTrackingConfig } from '../types/live2d.ts';
-import type { FullBodyStepResult } from './fullBodyMocap.ts';
+import type { FullBodyStepResult, ProjectionDetector } from './fullBodyMocap.ts';
 
 type Observation = NonNullable<FullBodyStepResult['measurements']>;
 
@@ -7,6 +7,7 @@ type Observation = NonNullable<FullBodyStepResult['measurements']>;
 // The timestamps passed back to the page use the page's time origin.
 export class ProjectionInference {
   private worker: Worker | null = null;
+  private detector?: ProjectionDetector;
   private ready: Promise<void> | null = null;
   private inFlight: { revision: number; at: number } | null = null;
   private configured = false;
@@ -24,7 +25,9 @@ export class ProjectionInference {
   constructor(
     onFailure: (reason: string) => void,
     onSample: (sample: Observation, fps: number, missed: number) => void,
+    detector?: ProjectionDetector,
   ) {
+    this.detector = detector;
     this.onFailure = onFailure;
     this.onSample = onSample;
   }
@@ -32,7 +35,7 @@ export class ProjectionInference {
   prepare(cpuOnly: boolean) {
     if (this.ready) return this.ready;
     const worker = this.worker = new Worker(new URL('./stageInference.worker.ts', import.meta.url),
-      { type: 'module', name: 'onigiri-tracking' });
+      { type: 'module', name: 'onigiri-' + (this.detector ?? 'tracking') });
     const fail = (reason: string) => {
       if (worker !== this.worker) return;
       this.dispose();
@@ -65,7 +68,8 @@ export class ProjectionInference {
       };
     });
     try {
-      worker.postMessage({ type: 'prepare', base: document.baseURI, cpuOnly });
+      worker.postMessage({ type: 'prepare', base: document.baseURI, cpuOnly,
+        ...(this.detector ? { detector: this.detector } : {}) });
     } catch {
       fail('tracking-error');
     }
@@ -136,5 +140,70 @@ export class ProjectionInference {
   dispose() {
     this.stop();
     this.releaseWorker();
+  }
+}
+
+// On the CPU path, a slow body detector must not delay the next blink.
+// One detector owns each model and may hold at most one transferred frame.
+// The face samples every camera tick. Hands and pose alternate at half rate.
+export class ParallelProjectionInference {
+  private face: ProjectionInference;
+  private hand: ProjectionInference;
+  private pose: ProjectionInference;
+  private body = false;
+  private turn = 0;
+  private lastTime = -1;
+  private fps = 0;
+
+  constructor(
+    onFailure: (reason: string) => void,
+    onSample: (sample: Observation, fps: number, missed: number) => void,
+  ) {
+    const slot = (detector: ProjectionDetector) => new ProjectionInference(onFailure, (sample, fps, missed) => {
+      if (detector === 'face') this.fps = fps;
+      onSample({ ...sample, detector }, this.fps, missed);
+    }, detector);
+    this.face = slot('face');
+    this.hand = slot('hand');
+    this.pose = slot('pose');
+  }
+
+  async prepare(cpuOnly: boolean) {
+    await Promise.all([this.face.prepare(cpuOnly), this.hand.prepare(cpuOnly), this.pose.prepare(cpuOnly)]);
+  }
+
+  configure(config: FaceTrackingConfig) {
+    this.face.configure(config);
+    this.hand.configure(config);
+    this.pose.configure(config);
+    this.body = config.enablePoseTracking;
+    this.turn = this.fps = 0;
+    this.lastTime = -1;
+  }
+
+  calibrate() {
+    this.face.calibrate();
+    if (this.body) this.pose.calibrate();
+  }
+
+  process(video: HTMLVideoElement, missed: number) {
+    if (video.readyState < 2 || video.currentTime === this.lastTime) return;
+    this.lastTime = video.currentTime;
+    this.face.process(video, missed);
+    if (this.body) (this.turn++ % 2 ? this.hand : this.pose).process(video, 0);
+  }
+
+  stop() {
+    this.face.stop();
+    this.hand.stop();
+    this.pose.stop();
+    this.body = false;
+  }
+
+  dispose() {
+    this.face.dispose();
+    this.hand.dispose();
+    this.pose.dispose();
+    this.body = false;
   }
 }

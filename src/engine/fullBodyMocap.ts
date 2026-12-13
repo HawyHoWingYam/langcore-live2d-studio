@@ -58,12 +58,15 @@ function matrixToEulerDeg(m: Float32Array | number[]): { yaw: number; pitch: num
   return { yaw: yaw * rad2deg, pitch: pitch * rad2deg, roll: roll * rad2deg };
 }
 
+export type ProjectionDetector = 'face' | 'hand' | 'pose';
+
 export interface FullBodyStepResult {
   params: Partial<ParamValues> | null;
   telemetry: TrackingTelemetry;
   decision: GestureDecision | null;
   /** Only fresh measurements, never cached values. Used by manually controlled projections. */
   measurements?: {
+    detector?: ProjectionDetector;
     frameAt: number;
     face: boolean;
     hands?: ('L' | 'R')[];
@@ -85,6 +88,7 @@ const neutralPose = {
  * - Automatic FPS watchdog with graceful degradation (pose_off -> hand_throttled -> face_only)
  */
 export class FullBodyMocapTracker {
+  private detector?: ProjectionDetector;
   private faceLandmarker: FaceLandmarker | null = null;
   private gestureRecognizer: GestureRecognizer | null = null;
   private poseLandmarker: PoseLandmarker | null = null;
@@ -194,7 +198,7 @@ export class FullBodyMocapTracker {
     };
 
     // 1. FaceLandmarker (required core; assign to local first to prevent GPU/WASM leaks on overlapping start())
-    if (!this.faceLandmarker) {
+    if ((!this.detector || this.detector === 'face') && !this.faceLandmarker) {
       const makeFace = (delegate: 'GPU' | 'CPU') =>
         vision.FaceLandmarker.createFromOptions(loader('face', delegate), {
           baseOptions: { modelAssetPath: asset(FACE_MODEL_LOCAL), delegate },
@@ -220,7 +224,7 @@ export class FullBodyMocapTracker {
     if (session !== this.sessionSeq) return;
 
     // 2. GestureRecognizer (dual hands + built-in gesture classification — optional graceful degrade)
-    if (!options.faceOnly && !this.gestureRecognizer) {
+    if ((!this.detector || this.detector === 'hand') && !options.faceOnly && !this.gestureRecognizer) {
       const makeGesture = (delegate: 'GPU' | 'CPU') =>
         vision.GestureRecognizer.createFromOptions(loader('hands', delegate), {
           baseOptions: { modelAssetPath: asset(GESTURE_MODEL_LOCAL), delegate },
@@ -247,7 +251,7 @@ export class FullBodyMocapTracker {
     if (session !== this.sessionSeq) return;
 
     // 3. PoseLandmarker Lite (full/upper body — optional graceful degrade)
-    if (!options.faceOnly && !this.poseLandmarker) {
+    if ((!this.detector || this.detector === 'pose') && !options.faceOnly && !this.poseLandmarker) {
       const makePose = (delegate: 'GPU' | 'CPU') =>
         vision.PoseLandmarker.createFromOptions(loader('pose', delegate), {
           baseOptions: { modelAssetPath: asset(POSE_MODEL_LOCAL), delegate },
@@ -279,8 +283,9 @@ export class FullBodyMocapTracker {
   }
 
   /** A projection worker gets transferred frames only. It never opens a source. */
-  public async prepareFrameAnalysis(base: string, cpuOnly: boolean) {
+  public async prepareFrameAnalysis(base: string, cpuOnly: boolean, detector?: ProjectionDetector) {
     this.stop();
+    this.detector = detector;
     const session = this.sessionSeq;
     await this.prepareModels(session, { cpuOnly }, base);
     if (session !== this.sessionSeq) return;
@@ -308,6 +313,7 @@ export class FullBodyMocapTracker {
   public stop(): void {
     this.sessionSeq++;
     this.running = false;
+    this.detector = undefined;
     this.lastVideoTime = -1;
     this.latestFaceLandmarks = [];
     this.latestHandLandmarks = [];
@@ -366,7 +372,9 @@ export class FullBodyMocapTracker {
     // that stream keeps its neutral values, never old uncalibrated limbs.
     if (newSource) this.calibration = { ...neutralPose };
     this.lastRawPose = { ...this.calibration };
-    if (!this.running || (requireBody && (!this.poseLandmarker || !this.gestureRecognizer))) return false;
+    const missingHands = (!this.detector || this.detector === 'hand') && !this.gestureRecognizer;
+    const missingPose = (!this.detector || this.detector === 'pose') && !this.poseLandmarker;
+    if (!this.running || (requireBody && (missingHands || missingPose))) return false;
     this.activePoseMode = mode;
     this.groovePhase = 0;
     this.prevWristX.clear();
@@ -405,7 +413,8 @@ export class FullBodyMocapTracker {
       frame?: VideoFrame }
   ): FullBodyStepResult {
     const input = options?.frame ?? this.video;
-    if (!this.running || !input || !this.faceLandmarker || ('readyState' in input && input.readyState < 2)) {
+    const needsFace = !this.detector || this.detector === 'face';
+    if (!this.running || !input || (needsFace && !this.faceLandmarker) || ('readyState' in input && input.readyState < 2)) {
       return {
         params: null,
         decision: null,
@@ -490,7 +499,7 @@ export class FullBodyMocapTracker {
     // --- 1. FaceLandmarker (every frame, wrapped safely against transient 0x0 video frames) ---
     let faceResult: ReturnType<FaceLandmarker['detectForVideo']> | null = null;
     try {
-      if (hasSize) {
+      if (hasSize && this.faceLandmarker) {
         faceResult = this.faceLandmarker.detectForVideo(input, detectTs);
       }
     } catch {
@@ -503,7 +512,7 @@ export class FullBodyMocapTracker {
     const target: Partial<ParamValues> = {};
     const manual = Boolean(options?.manualProjection);
     const measurements: NonNullable<FullBodyStepResult['measurements']> = {
-      frameAt: now, face: hasFace, params: {},
+      frameAt: now, face: hasFace, params: {}, detector: this.detector,
     };
     let faceCue: FaceCueObservation | null = null;
     let blinkL = 0;
@@ -646,7 +655,7 @@ export class FullBodyMocapTracker {
     // --- 2. Interleaved GestureRecognizer (Hand 21-pt + Gesture, every 2 or 3 frames) ---
     const allowHand = config.enableHandTracking && this.gestureRecognizer !== null && this.degradedLevel !== 'face_only';
     const handInterval = this.degradedLevel === 'hand_throttled' ? 3 : 2;
-    if (allowHand && this.totalFrames % handInterval === 0) {
+    if (allowHand && (this.detector === 'hand' || this.totalFrames % handInterval === 0)) {
       let gRes: ReturnType<GestureRecognizer['recognizeForVideo']> | null = null;
       try {
         if (hasSize) {
@@ -698,7 +707,7 @@ export class FullBodyMocapTracker {
       config.enablePoseTracking &&
       this.poseLandmarker !== null &&
       this.degradedLevel === 'none';
-    if (allowPose && this.totalFrames % 2 === 1) {
+    if (allowPose && (this.detector === 'pose' || this.totalFrames % 2 === 1)) {
       let pRes: ReturnType<PoseLandmarker['detectForVideo']> | null = null;
       try {
         if (hasSize) {

@@ -1,7 +1,7 @@
 import { createDefaultTrackingConfig, type ParamValues, type ParamId } from '../types/live2d.ts';
 import { FullBodyMocapTracker, type FullBodyStepResult } from './fullBodyMocap.ts';
 
-import { ProjectionInference } from './projectionInference.ts';
+import { ProjectionInference, ParallelProjectionInference } from './projectionInference.ts';
 import { usesCamera, type StageMode } from './stagePerformance.ts';
 
 const STALE_MS = 250;
@@ -23,6 +23,9 @@ export class StageObservations {
   private rates = { faceFps: 0, handFps: 0, poseFps: 0 };
   private sampleStart: number;
   private dropped = 0;
+  // A hand response can arrive after a newer face result. Never roll back
+  // the camera clock or apply an older result for the same detector.
+  private accepted = { all: -1, face: -1, hand: -1, pose: -1 };
 
   constructor(mode: StageMode, now: number) {
     this.startedAt = now;
@@ -54,11 +57,14 @@ export class StageObservations {
   record(measurements: FreshMeasurements, fps: number, now: number, missed = 0) {
     const m = measurements;
     this.checkLatch(now);
-    if (m.frameAt <= (this.seen.frame ?? -1)) return;
+    const group = m.detector ?? 'all';
+    if (!Number.isFinite(m.frameAt) || m.frameAt <= this.accepted[group]) return;
+    this.accepted[group] = m.frameAt;
     this.dropped += Math.max(0, missed);
     if (now - m.frameAt > STALE_MS) { this.dropped++; return; }
     this.fps = fps;
-    this.samples.face++;
+    const includesFace = group === 'all' || group === 'face';
+    if (includesFace) this.samples.face++;
     if (m.hands !== undefined) this.samples.hand++;
     if (m.pose !== undefined) this.samples.pose++;
     const elapsed = now - this.sampleStart;
@@ -71,13 +77,14 @@ export class StageObservations {
       this.samples = { face: 0, hand: 0, pose: 0 };
       this.sampleStart = now;
     }
-    this.observe('frame', true, m.frameAt);
-    this.observe('face', m.face, m.frameAt);
-    if (m.hands !== undefined) {
+    if (m.frameAt > (this.seen.frame ?? -1)) this.observe('frame', true, m.frameAt);
+    if (includesFace) this.observe('face', m.face, m.frameAt);
+    if ((group === 'all' || group === 'hand') && m.hands !== undefined) {
       this.observe('leftHand', m.hands.includes('L'), m.frameAt);
       this.observe('rightHand', m.hands.includes('R'), m.frameAt);
     }
-    if (m.pose !== undefined) {
+    const includesPose = group === 'all' || group === 'pose';
+    if (includesPose && m.pose !== undefined) {
       this.observe('pose', m.pose, m.frameAt);
       this.observe('leftFoot', m.pose && m.params.ParamLegL !== undefined, m.frameAt);
       this.observe('rightFoot', m.pose && m.params.ParamLegR !== undefined, m.frameAt);
@@ -89,10 +96,10 @@ export class StageObservations {
       if (!Number.isFinite(val) || /^Param(Mouth|Hat)/.test(key)) continue;
       const body = /^Param(Body|Leg|Arm)/.test(key);
       if (body) {
-        if (this.mode === 'face' || !m.pose || this.blocked.has('pose')) continue;
+        if (!includesPose || this.mode === 'face' || !m.pose || this.blocked.has('pose')) continue;
         if (key === 'ParamArmL' && !this.fresh('leftHand', now)) continue;
         if (key === 'ParamArmR' && !this.fresh('rightHand', now)) continue;
-      } else if (!m.face || this.blocked.has('face')) continue;
+      } else if (!includesFace || !m.face || this.blocked.has('face')) continue;
       this.held[key] = val;
     }
   }
@@ -142,7 +149,7 @@ export type CameraReport = (status: string, detail?: string, tracking?: ReturnTy
 // preview, no persisted state or camera reconnect may initiate capture.
 export class StageCamera {
   private tracker = new FullBodyMocapTracker();
-  private inference: ProjectionInference | null = null;
+  private inference: ProjectionInference | ParallelProjectionInference | null = null;
   private cfg = createDefaultTrackingConfig();
   private data: StageObservations | null = null;
   private mode: StageMode = 'auto';
@@ -158,12 +165,13 @@ export class StageCamera {
   private nextVideoFrame: number | null = null;
   private removeEnded: (() => void) | null = null;
 
-  constructor(video: HTMLVideoElement, report: CameraReport, cpuOnly = false) {
+  constructor(video: HTMLVideoElement, report: CameraReport, cpuOnly = false, parallel = cpuOnly) {
     this.video = video;
     this.report = report;
     this.cpuOnly = cpuOnly;
     if (typeof Worker !== 'undefined' && typeof VideoFrame !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
-      this.inference = new ProjectionInference(
+      const Inference = parallel ? ParallelProjectionInference : ProjectionInference;
+      this.inference = new Inference(
         reason => { if (this.pending || this.tracker.isRunning()) this.fault(reason); },
         (sample, fps, dropped) => this.data?.record(sample, fps, performance.now(), dropped),
       );

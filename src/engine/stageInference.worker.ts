@@ -11,7 +11,7 @@ self.onmessage = async ({ data }) => {
   try {
     switch (data.type) {
       case 'prepare':
-        await tracker.prepareFrameAnalysis(data.base, data.cpuOnly);
+        await tracker.prepareFrameAnalysis(data.base, data.cpuOnly, data.detector);
         respond({ type: 'ready' });
         break;
       case 'configure':

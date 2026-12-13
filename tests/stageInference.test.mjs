@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ProjectionInference } from '../src/engine/projectionInference.ts';
-import { StageCamera } from '../src/engine/stageCamera.ts';
+import { StageCamera, StageObservations } from '../src/engine/stageCamera.ts';
 import { FullBodyMocapTracker } from '../src/engine/fullBodyMocap.ts';
 import { createDefaultTrackingConfig } from '../src/types/live2d.ts';
 
@@ -29,7 +29,7 @@ function fakeStream() {
 
 // Only in-memory sources. A successful transfer gives ownership to the worker,
 // which either closes the frame after analysis or relinquishes it on termination.
-function harness(t) {
+function harness(t, parallel = false) {
   const workers = [], frames = [], streams = [], reports = [], errors = [], samples = [];
   const clock = { now: 100 };
   const transfer = new Set();
@@ -55,7 +55,7 @@ function harness(t) {
       if (clock.throwOn === message.type) throw new Error('transfer failed');
       if (message.type === 'frame') {
         assert.deepEqual(list, [message.frame]);
-        assert.equal(transfer.size, 0, 'only one outstanding frame');
+        assert.equal(this.messages.some(m => transfer.has(m.frame)), false, 'one outstanding frame per worker');
         transfer.add(message.frame);
       }
       this.messages.push(message);
@@ -101,7 +101,7 @@ function harness(t) {
       for (const cb of entries) cb(clock.now, { presentedFrames: ++presented });
     },
   };
-  const camera = new StageCamera(video, (...args) => reports.push(args), true);
+  const camera = new StageCamera(video, (...args) => reports.push(args), true, parallel);
   const inference = new ProjectionInference(reason => errors.push(reason), (...args) => samples.push(args));
   t.after(() => {
     camera.dispose();
@@ -115,7 +115,8 @@ function harness(t) {
   async function start(mode = 'face', deviceId = 'camera-1') {
     const boot = camera.configure(mode, { startCamera: true, deviceId });
     await flush();
-    workers.at(-1)?.ready();
+    if (parallel) workers.slice(-3).forEach(worker => worker.ready());
+    else workers.at(-1)?.ready();
     await boot;
   }
   return { workers, streams, frames, reports, errors, samples, video, clock, camera, inference, media, callbacks, start, flush };
@@ -428,4 +429,58 @@ test('upper-body calibration cannot copy guessed ankles into future full-body ma
   tracker.resetProjectionMode('full', true);
   assert.equal(tracker.calibration.ankleLY, .81);
   assert.equal(tracker.calibration.ankleRY, .82);
+});
+
+test('parallel CPU slots isolate a slow hand or body result from consecutive blinks', async t => {
+  const h = harness(t, true);
+  await h.start('full');
+  assert.equal(h.workers.length, 3);
+  const [face, hand, pose] = h.workers;
+  assert.deepEqual(h.workers.map(w => w.last('prepare').detector), ['face','hand','pose']);
+  h.video.tick();
+  face.result(face.last('frame'), sample(4));
+  assert.equal(hand.last('frame'), undefined);
+  const pending = pose.last('frame');
+  h.video.tick();
+  face.result(face.last('frame'), sample(9));
+  hand.result(hand.last('frame'), { hands: ['L'], face: false, params: {} });
+  assert.equal(h.camera.data.status(h.clock.now).face, true);
+  h.video.tick();
+  assert.equal(pose.last('frame'), pending);
+  assert.equal(face.messages.filter(m => m.type === 'frame').length, 3);
+  face.result(face.last('frame'), sample(12));
+  pose.result(pending, { pose: true, face: false, params: {ParamArmL: 0.72, ParamLegR: 0.8} });
+  assert.equal(h.camera.sample().ParamAngleX, 12);
+  assert.equal(h.camera.sample().ParamArmL, 0.72);
+  assert.equal(h.camera.sample().ParamLegR, 0.8);
+  const status = h.camera.data.status(h.clock.now);
+  assert.equal(status.frameAgeMs, 0);
+  assert.equal(status.poseAgeMs, 66);
+  assert.equal(status.face, true);
+  assert.equal(status.leftHand, true);
+  assert.equal(status.rightHand, false);
+  await h.camera.configure('face', {deviceId:'camera-1'});
+  h.video.tick();
+  h.video.tick();
+  assert.equal(hand.messages.filter(m=>m.type==='frame').length, 1);
+  assert.equal(pose.messages.filter(m=>m.type==='frame').length, 1);
+  assert.equal(h.streams.length, 1);
+});
+
+test('detector timestamps only advance and stale observations cannot cross channels', () => {
+  const data = new StageObservations('full', 0);
+  data.record({detector:'face',face:true,params:{ParamAngleX:8},frameAt:100},30,105);
+  data.record({detector:'pose',face:false,pose:true,params:{ParamLegR:0.4},frameAt:80},30,108);
+  data.record({detector:'pose',face:false,pose:true,params:{ParamLegR:0.9},frameAt:76},30,110);
+  data.record({detector:'hand',face:true,hands:[],params:{ParamAngleX:32, ParamLegR:0.8},frameAt:120},30,123);
+  assert.equal(data.status(130).face,true);
+  assert.equal(data.held.ParamAngleX,8);
+  assert.equal(data.held.ParamLegR,0.4);
+  assert.equal(data.status(130).frameAgeMs,10);
+  assert.equal(data.status(130).poseAgeMs,50);
+  data.record({detector:'face',face:false,params:{},frameAt:110},30,135);
+  data.record({detector:'face',face:true,params:{ParamAngleX:4},frameAt:105},30,138);
+  assert.equal(data.status(145).face,false);
+  data.record({detector:'pose',face:false,pose:true,params:{ParamLegR:0.6},frameAt:150},30,410);
+  assert.equal(data.held.ParamLegR,0.4);
 });
