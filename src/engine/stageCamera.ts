@@ -1,8 +1,7 @@
 import { createDefaultTrackingConfig, type ParamValues, type ParamId } from '../types/live2d.ts';
 import { FullBodyMocapTracker, type FullBodyStepResult } from './fullBodyMocap.ts';
 
-export type StageMode = 'auto' | 'manual' | 'live' | 'face' | 'upper' | 'full';
-export const usesCamera = (mode: StageMode) => mode === 'face' || mode === 'upper' || mode === 'full';
+import { usesCamera, type StageMode } from './stagePerformance.ts';
 
 const STALE_MS = 250;
 const REARM_MS = 1500;

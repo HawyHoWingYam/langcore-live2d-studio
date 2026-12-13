@@ -1,25 +1,11 @@
 import { useEffect, useRef } from 'react';
 import { findCharacterPack } from './characters/registry';
 import { parseRigManifest } from './characters/parseRig';
-import type { ParsedRigManifest } from './characters/types';
-import type { PetPartStateMap } from './types/petBridge';
-import type { PhysicsConfig, RenderOptions } from './types/live2d';
+import { StageAppearance, stagePhysics, stageView } from './engine/stageAppearance';
 import { Live2DPhysicsEngine } from './engine/physics';
 import { Live2DWebGLRenderer } from './engine/webglRenderer';
-import { resolvePartVisibilityWithRules } from './engine/gestureStateMachine';
 import { StageCamera } from './engine/stageCamera';
-import { StagePerformance } from './engine/stagePerformance';
-
-const physicsConfig: PhysicsConfig = {
-  enabled: true, hairStiffness: 1, hairDamping: 0.72, eyeJellyIntensity: 1.08,
-  clothIntensity: 1, earBounce: 1.1, bustIntensity: 1, bustSoftness: 1,
-  breathEnabled: true, breathSpeed: 0.95, breathAmp: 0.85,
-  autoBlink: true, blinkInterval: 3.4, ledPulse: true,
-};
-const renderOptions: RenderOptions = {
-  showMeshWireframe: false, showPivots: false, showBounds: false,
-  backgroundStyle: 'transparent', zoom: 1.06, panX: 0, panY: -0.04,
-};
+import { StagePerformance, usesCamera } from './engine/stagePerformance';
 
 function localParentOrigin() {
   if (window.parent === window || !document.referrer) return null;
@@ -35,6 +21,7 @@ function localParentOrigin() {
 // Agent playback or microphone is mounted on this separate projection page.
 export default function StageApp() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const shadowRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
@@ -46,12 +33,9 @@ export default function StageApp() {
     const characterId = params.get('character') ?? params.get('char') ?? '';
     const pack = findCharacterPack(characterId);
     const physics = new Live2DPhysicsEngine();
-    const hidden = new Set<string>();
-    let manifest: ParsedRigManifest | null = null;
-    let defaults: PetPartStateMap = {};
-    let parts: PetPartStateMap = {};
-    let expressionParts: Record<string, boolean> | undefined;
     let renderer: Live2DWebGLRenderer | null = null;
+    const appearance = new StageAppearance(pack?.props ?? [], shadowRef.current!,
+      (parts) => renderer?.updatePartState(parts));
     let disposed = false;
     let paused = false;
     let ready = false;
@@ -76,7 +60,7 @@ export default function StageApp() {
 
     function announceReady() {
       if (ready && authorized) send('AVATAR_STAGE_READY', {
-        visibleParts: Object.keys(parts).filter((id) => parts[id].visible),
+        visibleParts: Object.keys(appearance.parts).filter((id) => appearance.parts[id].visible),
       });
     }
 
@@ -104,42 +88,9 @@ export default function StageApp() {
       schedule();
     }
 
-    function updateExpression(next: Record<string, boolean> | undefined) {
-      if (expressionParts === next || !manifest || !pack) return;
-      const patch: Record<string, boolean> = {};
-      for (const key of Object.keys(expressionParts ?? {})) {
-        if (/^eye_[LR]_alt_/.test(key)) patch[key] = false;
-      }
-      for (const [key, value] of Object.entries(next ?? {})) {
-        if (/^eye_[LR]_alt_/.test(key)) patch[key] = value;
-      }
-      expressionParts = next;
-      if (Object.keys(patch).length) {
-        parts = resolvePartVisibilityWithRules(parts, patch, manifest, pack.props);
-        renderer?.updatePartState(parts);
-      }
-    }
-
-    function showParts(patch: Record<string, boolean> | null) {
-      if (!manifest || !pack) return;
-      if (!patch) {
-        hidden.clear();
-        expressionParts = undefined;
-        parts = structuredClone(defaults);
-      } else {
-        const allowed: Record<string, boolean> = {};
-        for (const [id, value] of Object.entries(patch)) {
-          if (typeof value !== 'boolean' || /^(mouth_|eye_[LR]_alt_)/.test(id)) continue;
-          allowed[id] = value;
-        }
-        parts = resolvePartVisibilityWithRules(parts, allowed, manifest, pack.props, { autoHiddenParts: hidden });
-      }
-      renderer?.updatePartState(parts);
-    }
-
     const acting = new StagePerformance((status, seq, cueId, detail) => {
       send('AVATAR_STAGE_STATUS', { status, mode: acting.mode, seq, cueId, detail });
-    }, showParts);
+    }, (patch) => appearance.show(patch));
     const camera = new StageCamera(video, (status, detail, tracking) => {
       send('AVATAR_STAGE_STATUS', { status, seq: acting.configSeq, mode: acting.mode, detail, tracking });
       if (status === 'camera-started' || status === 'camera-stopped') void cameraDevices();
@@ -162,7 +113,7 @@ export default function StageApp() {
         if (ws !== socket || disposed) return;
         ws.send(JSON.stringify({ type: 'hello', capabilities: {
           role, characterId: pack.id, availableCharacters: [pack.id], canRecord: false,
-          expressions: [], props: pack.props.map((p) => ({ id: p.id, label: p.label.en, visible: parts[p.id]?.visible })),
+          expressions: [], props: pack.props.map((p) => ({ id: p.id, label: p.label.en, visible: appearance.parts[p.id]?.visible })),
         } }));
       };
       ws.onmessage = (e) => {
@@ -209,8 +160,9 @@ export default function StageApp() {
       const dt = lastTime ? (now - lastTime) / 1000 : 1 / 60;
       const held = camera.sample();
       const { params, allowAutoBlink, expressionParts } = acting.sample(now, dt, held);
-      updateExpression(expressionParts);
-      renderer!.render(physics.update(dt, params, physicsConfig, allowAutoBlink), renderOptions);
+      const frame = physics.update(dt, params, stagePhysics, allowAutoBlink);
+      appearance.prepare(frame, canvas.clientWidth / canvas.clientHeight, expressionParts);
+      renderer!.render(frame, stageView);
       drawTimes.push(performance.now() - drawStart);
       if (lastTime) frameStats.push(now - lastTime);
       else statsStarted = now;
@@ -265,12 +217,7 @@ export default function StageApp() {
         if (expired()) return;
         await renderer.loadRig(data, pack.render);
         if (expired()) return;
-        // Snapshot the manifest defaults before updatePartState mutates metadata.
-        const initial = Object.fromEntries(data.parts.map((p) => [p.id, { visible: p.visible, opacity: p.opacity }]));
-        defaults = initial;
-        if (!manifest) parts = structuredClone(initial);
-        manifest = data;
-        renderer.updatePartState(parts);
+        appearance.load(data);
         physics.reset();
         render(performance.now());
         if (!renderer.hasVisibleFrame()) throw new Error('empty-frame');
@@ -309,6 +256,7 @@ export default function StageApp() {
         case 'AVATAR_GAZE': acting.look(data.x, data.y); break;
         case 'AVATAR_STAGE_CONFIG':
           if (ready && authorized && acting.configure(data, performance.now())) {
+            appearance.track(usesCamera(acting.mode), acting.mode === 'upper' || acting.mode === 'full');
             if (role === 'stage_primary') void camera.configure(acting.mode, data);
             send('AVATAR_STAGE_STATUS', { status: 'configured', seq: data.seq, mode: acting.mode });
           }
@@ -353,7 +301,8 @@ export default function StageApp() {
   }, []);
 
   return <>
-    <canvas ref={canvasRef} style={{ display: 'block', width: '100vw', height: '100vh' }} />
+    <div ref={shadowRef} aria-hidden="true" />
+    <canvas ref={canvasRef} style={{ display: 'block', position: 'relative', width: '100vw', height: '100vh' }} />
     <video ref={videoRef} playsInline muted hidden />
   </>;
 }

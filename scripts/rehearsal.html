@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>飯糰司儀 ｜ 百農社年會彩排</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--pine:#164c41;--gold:#d7b66d;--paper:#f9f7ef;--line:#dad7c7}
+body,button,input{font-family:"Microsoft JhengHei","PingFang HK","Noto Sans TC",sans-serif}
+body{margin:0;background:var(--paper);color:#163d35}
+button{cursor:pointer;border:0;color:inherit;background:none;font-weight:650;font-size:inherit;touch-action:manipulation}
+button:focus-visible,input:focus-visible{outline:3px solid #dba843;outline-offset:3px}
+button:disabled{cursor:wait}
+button,svg{flex-shrink:0}
+main{min-height:100svh;display:grid;grid-template-columns:minmax(460px,1fr) minmax(490px,45%)}
+#board{display:flex;flex-direction:column;justify-content:center;width:100%;max-width:800px;margin:auto;padding:clamp(22px,4.3vh,60px) clamp(24px,3.7vw,72px);gap:clamp(18px,3.6vh,44px)}
+h1,h2,p{margin:0}
+h1{font:700 clamp(25px,2.25vw,45px)/1.3 "Microsoft JhengHei",sans-serif;letter-spacing:.07em}
+h2{font-size:clamp(16px,1.28vw,24px);letter-spacing:.06em}
+section>header,.bar{display:flex;align-items:center;justify-content:space-between;gap:12px}
+section>header{margin-bottom:13px}
+.rule{height:1px;background:var(--line);flex:1}
+.small{font-size:12px;letter-spacing:.1em;font-weight:600;color:#627467}
+.acts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.acts button{display:flex;gap:clamp(4px,.8vw,14px);align-items:center;justify-content:start;text-align:left;background:#fffefa;border:1px solid var(--line);border-radius:9px;padding:0 clamp(8px,.9vw,16px);font-size:clamp(14px,1.04vw,19px);height:clamp(40px,6vh,66px)}
+.acts button:hover{border-color:#a48747}
+.acts button[aria-pressed=true],.choices button[aria-pressed=true]{color:white;background:var(--pine);border-color:var(--pine)}
+.acts span{font:italic 16px Georgia,serif;color:#937238}
+.acts button[aria-pressed=true] span{color:#f7d897}
+.choices{display:flex;gap:6px;flex-wrap:wrap}
+.choices button{font-size:clamp(14px,1vw,19px);padding:.56em .93em;background:#ebece2;border-radius:7px}
+.choices button:hover{background:#d8e4d8}
+#board footer{display:flex;align-items:center;gap:9px;font-size:13px;color:#616f67;line-height:1.7}
+#board footer svg{width:19px;height:19px}
+#stage{position:relative;isolation:isolate;overflow:hidden;min-height:635px;background:radial-gradient(ellipse 69% 58% at 49% 48%,#4c8572 0%,#235c4e 53%,#0b3b33 100%);color:#fffdf3}
+#stage:before{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse 45% 7% at 50% 74%,#daedbe2e,transparent),radial-gradient(ellipse 51% 145% at 49% -74%,#fff3bf40,transparent)}
+.ring{position:absolute;z-index:-1;left:50%;top:49%;transform:translate(-50%,-50%);border:1px solid #d4bf8040;width:min(80%,73vh);aspect-ratio:1;border-radius:50%}
+.ring:after,.ring:before{position:absolute;content:"";border:1px solid #d4bf8029;inset:10px;border-radius:50%}
+.ring:before{inset:-15%;border-color:#d4bf801f}
+#stage>header{position:absolute;z-index:2;top:5%;left:6%;right:6%;display:flex;justify-content:space-between;align-items:start}
+.brand{margin-bottom:8px;font-size:12px;letter-spacing:.23em;color:#edcf91;font-weight:700;text-transform:uppercase}
+#size,#sequence{display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid #ffffff60;border-radius:20px;font-size:13px}
+#size:hover{background:#ffffff16}
+#size[aria-pressed=true]{background:#fffbf1;color:#164c41}
+#sequence{border-color:#c3cabc}
+#sequence:hover{border-color:var(--pine)}
+#sequence[aria-pressed=true]{color:#fff;background:var(--pine)}
+#portrait{position:absolute;left:50%;top:48%;transform:translate(-50%,-50%);width:100%;height:107%}
+#portrait.corner{width:172.8px;height:230.4px}
+canvas{position:relative;display:block;width:100%;height:100%}
+.transport{position:absolute;left:6%;right:6%;bottom:5%}
+#position{color:#f0d498;letter-spacing:.1em;font:italic 19px Georgia,serif}
+#current{font-weight:700;font-size:clamp(20px,1.8vw,30px);letter-spacing:.08em}
+#clock{font:13px ui-monospace,Consolas,monospace;color:#f1e9d1}
+.bar{justify-content:start}
+.bar + .bar{margin-top:14px}
+.space{flex:1}
+.transport button{display:grid;place-items:center;padding:5px}
+.transport button:hover{color:var(--gold)}
+svg{display:block;width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+#play{width:42px;height:42px;background:#fff9e9;color:var(--pine);border-radius:50%}
+#play:hover{background:#f8d692}
+#play[data-pause=false] .pause,#play[data-pause=true] .play{display:none}
+#progress{flex:1;min-width:30px;accent-color:#edcb81;cursor:pointer;height:6px;border-radius:6px}
+#message{position:absolute;top:46%;width:100%;padding:0 30px;text-align:center;font-size:16px;line-height:1.8}
+@media(max-width:950px){
+ main{display:block}
+ #stage{min-height:420px;height:62svh}
+ #stage>header{top:4%}
+ #portrait{height:93%;top:46%}
+ #size{padding:6px 10px;font-size:12px}
+ #board{padding:25px 6%;gap:24px}
+ #current{font-size:19px}
+ .brand{font-size:10px}
+ .bar{gap:9px}
+ .bar+.bar{margin-top:8px}
+ .transport{bottom:4%}
+ .acts button{font-size:14px;justify-content:center;padding:0 4px}
+ .acts span{font-size:12px}
+ .choices button{font-size:14px}
+ .ring{width:62%;max-width:40vh}
+}
+@media(max-width:405px){.acts span{display:none}#clock{font-size:11px}.brand{letter-spacing:.13em}.choices button{padding:.5em .74em}}
+</style>
+</head>
+<body>
+<main>
+<div id="stage">
+ <div class="ring"></div>
+ <header>
+  <div><p class="brand">百農社 · 年會彩排</p><h1>飯糰司儀</h1></div>
+  <button id="size" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="2"/><rect x="12" y="12" width="6" height="5" rx=".5"/></svg><span>角落尺寸</span></button>
+ </header>
+ <div id="portrait"><div id="shadow" aria-hidden="true"></div><canvas aria-label="飯糰司儀動作預覽"></canvas></div>
+ <p id="message" role="status">正在準備舞台…</p>
+ <div class="transport">
+  <div class="bar"><span id="position"></span><span id="current" aria-live="polite"></span><span class="space"></span><output id="clock"></output></div>
+  <div class="bar">
+   <button id="prev" aria-label="上一段"><svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 8 12l11 7Z"/></svg></button>
+   <button id="play" aria-label="暫停" data-pause="true"><svg class="pause" viewBox="0 0 24 24" style="stroke-width:4"><path d="M8 5v14M16 5v14"/></svg><svg class="play" viewBox="0 0 24 24" style="fill:currentColor"><path d="m7 4 13 8-13 8Z"/></svg></button>
+   <button id="next" aria-label="下一段"><svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l11 7-11 7Z"/></svg></button>
+   <input id="progress" type="range" min="0" max="100" step="1" value="0" aria-label="逐格預覽動作">
+   <button id="restart" aria-label="重播本段"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2.8 8M3 4v7h7"/></svg></button>
+  </div>
+ </div>
+</div>
+<div id="board">
+ <section>
+  <header><h2>表演選段</h2><div class="rule"></div><button id="sequence" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M3 6h10M3 12h10M3 18h7M16 11l6 4-6 4Z"/></svg><span>順序播放</span></button></header>
+  <div class="acts" id="scenes"></div>
+ </section>
+ <section>
+  <header><h2>性格</h2><div class="rule"></div><span class="small">動作幅度</span></header>
+  <div class="choices" id="style"></div>
+ </section>
+ <section>
+  <header><h2>情緒</h2><div class="rule"></div><span class="small">眼神與表情</span></header>
+  <div class="choices" id="mood"></div>
+ </section>
+ <footer><svg viewBox="0 0 24 24"><path d="M3 9h4l6-5v16l-6-5H3ZM17 9l5 6m0-6-5 6"/></svg>無聲彩排，口型按模擬節奏變化。拖動時間軸可逐格查看。</footer>
+</div>
+</main>
+<script id="data" type="application/json">/*__PRESENTATION__*/</script>
+<script>/*__PREVIEW_RUNTIME__*/</script>
+</body>
+</html>

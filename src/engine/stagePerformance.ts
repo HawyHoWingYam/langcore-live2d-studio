@@ -2,7 +2,10 @@ import { EXPRESSION_PRESETS, PARAM_DEFINITIONS, createDefaultParams, type ParamI
 import type { AgentKeyframe } from '../types/agentDriver.ts';
 import { compileAgentKeyframes, getKeyframesDurationSec } from './agentTimeline.ts';
 import { buildStageMouthMarks, stageMouth, type StageSegment } from './stageSpeech.ts';
-import { usesCamera, type CameraCommand, type StageMode } from './stageCamera.ts';
+import type { CameraCommand } from './stageCamera.ts';
+
+export type StageMode = 'auto' | 'manual' | 'live' | 'face' | 'upper' | 'full';
+export const usesCamera = (mode: StageMode) => mode === 'face' || mode === 'upper' || mode === 'full';
 
 interface Acting {
   expression?: string;
@@ -69,6 +72,10 @@ const styles = {
   formal: { amplitude: 0.68, bounce: 0.018, tilt: 0, warmth: 0.03 },
 };
 
+const restingSmile: Record<string, number> = {
+  neutral: 0.25, happy: 0.7, excited: 0.88, tense: -0.28, touched: 0.27, playful: 0.62, surprised: 0.08,
+};
+
 const feelings: Record<string, Pose> = {
   neutral: {},
   happy: { ParamCheek: 0.61, ParamEyeLSmile: 0.62, ParamEyeRSmile: 0.62, ParamBrowLY: 0.2, ParamBrowRY: 0.2 },
@@ -89,7 +96,8 @@ function visualMotion(message: Acting, start: number, previous: ParamValues): Mo
       for (const [raw, value] of Object.entries(frame.params)) {
         const key = raw as ParamId;
         const limit = limits.get(key);
-        if (!limit || !Number.isFinite(value) || key.startsWith('ParamMouth')) continue;
+        const chewing = key === 'ParamMouthOpenY' && message.motionPreset === 'feast_chew';
+        if (!limit || !Number.isFinite(value) || (key.startsWith('ParamMouth') && !chewing)) continue;
         params[key] = clamp(value, limit.min, limit.max);
         from[key] = previous[key];
       }
@@ -159,6 +167,8 @@ export class StagePerformance {
   private emotion = 'neutral';
   private style = styles.lively;
   private expression = '';
+  private expressionAt = 0;
+  private phraseEnergy = 0;
   private gaze = { x: 0, y: 0 };
   private settled = createDefaultParams();
   private pose = createDefaultParams();
@@ -174,13 +184,16 @@ export class StagePerformance {
     if (Number.isFinite(x) && Number.isFinite(y)) this.gaze = { x: clamp(x,-1,1), y: clamp(y,-1,1) };
   }
 
-  private applyActing(a: Acting) {
+  private applyActing(a: Acting, now: number) {
     if (a.personality && Object.hasOwn(styles, a.personality)) this.style = styles[a.personality as keyof typeof styles];
     if (a.emotion && Object.hasOwn(feelings, a.emotion)) {
       this.emotion = a.emotion;
       this.expression = '';
     }
-    if (typeof a.expression === 'string') this.expression = aliases[a.expression] ?? a.expression;
+    if (typeof a.expression === 'string') {
+      this.expression = aliases[a.expression] ?? a.expression;
+      this.expressionAt = now;
+    }
     if (a.props && typeof a.props === 'object') this.showParts(a.props);
   }
 
@@ -192,7 +205,7 @@ export class StagePerformance {
       this.mode = message.mode;
       this.gesture = null;
     }
-    this.applyActing(message);
+    this.applyActing(message, now);
     if (message.keyframes?.length || message.motionPreset)
       this.gesture = visualMotion(message, now, this.pose);
     return true;
@@ -206,7 +219,7 @@ export class StagePerformance {
       this.finish('interrupted');
       this.cueSeq = seq;
       this.gesture = null;
-      this.applyActing(message);
+      this.applyActing(message, now);
       const motion = visualMotion(message, now, this.pose);
       const duration = safe(message.durationMs) || (message.silent ? motion.duration : 0);
       this.cue = {
@@ -242,6 +255,7 @@ export class StagePerformance {
     // Scopes are independent. An old cancellation must not reset newer props.
     if (seq !== undefined && (!validSeq(seq) || seq < this.cueSeq)) return false;
     this.finish('interrupted');
+    this.phraseEnergy = 0;
     this.cueSeq = Math.max(this.cueSeq, seq ?? -1);
     if (seq === undefined || seq >= this.configSeq) {
       this.configSeq = Math.max(this.configSeq, seq ?? -1);
@@ -272,9 +286,15 @@ export class StagePerformance {
     const ms = cue ? (cue.silent ? now - cue.start : cue.time) : 0;
     const level = cue && !cue.silent && now - cue.lastFrame < 200 ? clamp(cue.level, 0, 1) : 0;
     const out = this.settled;
+    const expressionAge = now - this.expressionAt;
+    // A wink is a short action. Leave its smile in place, not a permanently
+    // closed eye. An operator's eyes and a name always take precedence.
+    const wink = this.expression === 'amused' && !camera && !reading;
+    const closed = wink ? sigmoid(clamp((expressionAge - 65) / 100, 0, 1)) *
+      sigmoid(clamp((555 - expressionAge) / 180, 0, 1)) : 0;
     const face = EXPRESSION_PRESETS.find((e) => e.id === this.expression);
     const emotion = feelings[this.emotion];
-    const blinkLock = camera && held?.ParamEyeLOpen !== undefined;
+    const blinkLock = (camera && held?.ParamEyeLOpen !== undefined) || closed > 0.05;
     const ease = (id: ParamId, v: number, speed: number) => {
       this.pose[id] += (v - this.pose[id]) * (1 - Math.exp(-speed * dt));
     };
@@ -283,18 +303,22 @@ export class StagePerformance {
       out[p.id] = p.defaultValue;
     }
     const cadence = reading ? 0.12 : lively.amplitude;
-    const energy = level * cadence;
+    // Follow phrases with the body. Syllables and consonants stay on the
+    // independent, much faster mouth envelope.
+    this.phraseEnergy += (level - this.phraseEnergy) * (1 - Math.exp(-dt * (level > this.phraseEnergy ? 13 : 4.6)));
+    const energy = this.phraseEnergy * cadence;
     const sway = Math.sin(t * 1.17) * 0.7 + Math.sin(t * 0.52) * 0.3;
-    const listen = !cue || (cue.live && level < 0.03);
+    const listen = !cue || (cue.live && this.phraseEnergy < 0.055);
     if (!camera) {
       // The eyes lead the head. Body weight settles slightly later.
-      const attention = reading ? 0.25 : 1;
-      out.ParamEyeBallX = g.x * 0.88 * attention;
-      out.ParamEyeBallY = g.y * 0.72 * attention;
+      const attention = reading ? 0.35 : 1;
+      out.ParamEyeBallX = g.x * (reading ? 0.72 : 0.88);
+      out.ParamEyeBallY = g.y * (reading ? 0.56 : 0.72);
       out.ParamAngleX = g.x * 20 * attention + sway * 2.6 * cadence;
       out.ParamAngleY = g.y * 13 * attention + Math.sin(t * 0.94) * 1.35 * cadence + energy * 1.8;
       out.ParamAngleZ = -g.x * 4 * attention + (listen ? lively.tilt + 1.3 : lively.tilt * 0.35) + sway * cadence;
       if (this.emotion === 'tense') out.ParamAngleY -= 2.3 * cadence;
+      if (closed) out.ParamAngleZ += 5.6 * closed * cadence;
     }
     if (!camera || this.mode === 'face') {
       const x = camera ? (held?.ParamAngleX ?? 0) / 24 : g.x * (reading ? 0.25 : 1);
@@ -309,6 +333,7 @@ export class StagePerformance {
       const id = p.id;
       if (!/^Param(Eye[LR]|EyeStarry|Brow|Cheek)/.test(id)) continue;
       out[id] = emotion[id] ?? face?.params[id] ?? out[id];
+      if (id === 'ParamEyeLOpen' && this.expression === 'amused') out[id] = 1 - closed;
       if (id === 'ParamCheek') out[id] += lively.warmth;
     }
     if (cue && !reading && !camera) animate(out, cue.motion, ms, lively.amplitude);
@@ -324,8 +349,16 @@ export class StagePerformance {
         if (held[id] !== undefined && accent !== undefined) out[id] += (accent - out[id]) * 0.18;
       }
     }
+    const chew = !camera && !reading && ((cue?.silent && cue.motion.id === 'feast_chew') ||
+      (!cue && this.gesture?.id === 'feast_chew')) ? out.ParamMouthOpenY : 0;
     Object.assign(out, stageMouth(cue?.mouth ?? [], ms, level));
-    if (level < 0.025) out.ParamMouthForm = 0.33 + lively.warmth;
+    if (chew) out.ParamMouthOpenY = chew;
+    if (level < 0.025) {
+      const smile = this.emotion === 'neutral' && face && face.id !== 'default'
+        ? face.params.ParamMouthForm : restingSmile[this.emotion];
+      out.ParamMouthForm = (smile ?? 0.25) + lively.warmth;
+      out.ParamMouthX = closed * 0.3;
+    }
     for (const p of PARAM_DEFINITIONS) {
       const id = p.id;
       if (p.readOnlyPhysics) continue;
@@ -336,7 +369,11 @@ export class StagePerformance {
     if (level === 0 && this.pose.ParamMouthOpenY < 0.01) this.pose.ParamMouthOpenY = 0;
     // During a name the post-audio nod is owned by the parent. Keep the eyes
     // unobstructed, as in camera mode. Never replace an audio-driven mouth.
-    const expressionParts = reading || camera ? undefined : face?.partOverrides;
+    // Long-running moods settle on the brows and cheeks after the initial
+    // accent. Explicit costume/expression selections stay put.
+    const settledMood = (this.emotion === 'touched' && face?.id === 'cry' && expressionAge >= 2000) ||
+      (this.emotion === 'surprised' && face?.id === 'shocked' && expressionAge >= 1550);
+    const expressionParts = reading || camera || settledMood ? undefined : face?.partOverrides;
     return { params: this.pose, allowAutoBlink: !blinkLock, expressionParts };
   }
 }

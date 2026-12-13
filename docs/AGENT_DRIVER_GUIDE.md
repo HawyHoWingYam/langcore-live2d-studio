@@ -32,6 +32,18 @@ Run `npm test` and `npm run check:packs` for regression coverage. For a browser 
 
 Use `python scripts/measure-projection.py default` for an isolated performance sample. The script reports the actual WebGL renderer and host cadence in a 1440 × 810 headless viewport. It compares an empty host, a 250 × 280 embed, a 480 × 640 embed with a CSS scale of 0.56, a synthetic speech envelope with a hand gesture, and a paused canvas. To compare renderers sequentially, pass `default d3d11 swiftshader`. Each `studio` sample describes about one second. `p95Ms` measures intervals between frames. `drawP95Ms` measures JavaScript plus draw submission time and excludes asynchronous GPU and compositor work. CSS transforms change the displayed size while the device-pixel drawing buffer can stay larger. These short samples exclude the real host's card graphics, physical camera and audio processing.
 
+### Private mascot rehearsal
+
+From Studio, build a self-contained visual review using the trusted show project's motion presets.
+
+```powershell
+node scripts/build-stage-rehearsal.mjs ../2024_annual_dinner_lottery-master/server/avatarBridge.js
+```
+
+Open `exports/onigiri-mc-rehearsal.html` in Edge or Chrome. A second argument such as `review-02.html` creates a new file in `exports/`. Existing files are protected. Keep these files private because they embed the original runtime textures. The HTML includes no source layers, names, recordings, camera code or network calls.
+
+Choose any of the 15 performances, change personality and expression separately, or select the corner size to check readability. The timeline supports stepping through gestures. The name cue uses a separate nod after the simulated speech ends. Speech uses a synthetic envelope and the meal sequence uses explicit chewing poses. Neither plays sound. The preview uses the same projection physics, eye and prop visibility, articulation limits and WebGL meshes as the embedded stage. Verify real timing and audio separately on the show controller.
+
 ### Security Model (Local-First)
 
 Because Vite dev binds `host: true` by default, the Agent Driver bridge **strictly enforces loopback access** (`127.0.0.1`, `::1`, `localhost` + `Host` + `Origin` validation) and returns `403` for non-local requests.

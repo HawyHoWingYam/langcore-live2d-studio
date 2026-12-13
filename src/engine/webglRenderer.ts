@@ -862,6 +862,12 @@ export class Live2DWebGLRenderer {
   private fLiveHeadPivotX = 0;
   private fLiveHeadPivotY = 0;
   private fNeckless = false;
+  private fArmSpanL = 180;
+  private fArmSpanR = 180;
+  private fFistL?: PartRect;
+  private fFistR?: PartRect;
+  private fLipY = 0;
+  private fJawY = 0;
   private fBounceY = 0;
   private fSquashX = 1;
   private fSquashY = 1;
@@ -1625,6 +1631,8 @@ export class Live2DWebGLRenderer {
     let altEyeL = false;
     let altEyeR = false;
     let altMouth = false;
+    this.fArmSpanL = this.fArmSpanR = 180;
+    this.fFistL = this.fFistR = undefined;
     for (const part of this.parts) {
       if (!part.meta.visible || part.meta.opacity <= 0.01) continue;
       if (part.role === PartRole.EYE_ALT) {
@@ -1632,6 +1640,14 @@ export class Live2DWebGLRenderer {
         else altEyeR = true;
       } else if (part.role === PartRole.MOUTH_ALT) {
         altMouth = true;
+      } else if (this.fNeckless && part.role === PartRole.ARM_LIMB) {
+        const span = Math.max(40, part.meta.bounds.w, part.meta.bounds.h);
+        if (part.sideSign >= 0) this.fArmSpanL = span;
+        else this.fArmSpanR = span;
+        if (part.meta.poseTag === 'cheer') {
+          if (part.sideSign >= 0) this.fFistL = part.meta.bounds;
+          else this.fFistR = part.meta.bounds;
+        }
       }
     }
     this.fHasAltEyeL = altEyeL;
@@ -1703,6 +1719,18 @@ export class Live2DWebGLRenderer {
       Math.min(1, Math.max((this.fMouthPucker - 0.30) * 2.2, (this.fMouthFunnel - 0.42) * 2.1))
     );
     this.fOpenAlpha = Math.max(0, Math.min(1, (this.fMouthOpen - 0.06) * 6.5));
+    if (this.fNeckless) {
+      // The closed smile and open mouth are painted in different boxes.
+      // Crossfade around one jaw centre, otherwise two mouths appear at
+      // low levels. The tongue must share the cavity's scaling centre.
+      const k = Math.max(0, Math.min(1, (this.fMouthOpen - 0.06) / 0.11));
+      this.fOpenAlpha = k * k * (3 - 2 * k);
+      const open = this.partMap.get('mouth_cavity')?.meta.bounds;
+      const closed = this.partMap.get('mouth_closed')?.meta.bounds;
+      this.fJawY = open ? open.y + open.h * 0.5 : manifest.mouthCenter[1];
+      const restY = closed ? closed.y + closed.h * 0.5 : this.fJawY;
+      this.fLipY = restY + (this.fJawY - restY) * Math.min(1, this.fMouthOpen * 1.6);
+    }
     this.fMouthScaleX =
       0.86 + this.fMouthForm * 0.28 - this.fMouthFunnel * 0.32 - this.fMouthPucker * 0.38;
     this.fMouthScaleY =
@@ -1884,7 +1912,7 @@ export class Live2DWebGLRenderer {
     )) {
       opacity = 0;
     } else if (role === PartRole.MOUTH_CLOSED) {
-      opacity *= Math.max(0, Math.min(1, 1 - (mouthOpen - 0.04) * 7.0));
+      opacity *= this.fNeckless ? 1 - this.fOpenAlpha : Math.max(0, Math.min(1, 1 - (mouthOpen - 0.04) * 7.0));
     } else if (role === PartRole.MOUTH_POUT) {
       opacity *= this.fOpenAlpha * this.fPoutBlend;
     } else if (role === PartRole.MOUTH_CAVITY || role === PartRole.MOUTH_TONGUE) {
@@ -2636,6 +2664,7 @@ export class Live2DWebGLRenderer {
           const cornerCurve = evalBezierPath1D(u, 1.0, -0.15, -0.15, 1.0);
           const widthFactor = Math.max(0.45, 0.92 + mouthForm * 0.22 - mouthPucker * 0.36);
           x = boxCx + (x - boxCx) * widthFactor + this.fMouthShiftX;
+          if (this.fNeckless) y = this.fLipY + (y - boxCy) * (1 - 0.32 * this.fOpenAlpha);
           y -= mouthForm * 5.0 * cornerCurve;
           y -= mouthX * (u - 0.5) * 6.0;
           this.applyHeadTransformInPlace(x, y, 0.76, 0.70, 0.05);
@@ -2647,7 +2676,7 @@ export class Live2DWebGLRenderer {
           const poutScaleX = 0.72 + mouthFunnel * 0.40 - mouthPucker * 0.20;
           const poutScaleY = 0.52 + mouthOpen * 0.68 + mouthFunnel * 0.16 - mouthPucker * 0.14;
           x = boxCx + (x - boxCx) * poutScaleX + this.fMouthShiftX * 0.85;
-          y = boxCy + (y - boxCy) * poutScaleY;
+          y = (this.fNeckless ? this.fLipY : boxCy) + (y - boxCy) * poutScaleY;
           this.applyHeadTransformInPlace(x, y, 0.77, 0.71, 0.05);
           x = this.tmpX;
           y = this.tmpY;
@@ -2657,7 +2686,9 @@ export class Live2DWebGLRenderer {
           const topY = b.y + b.h * 0.24;
           const cornerLift = evalBezierPath1D(u, 1.0, 0.0, 0.0, 1.0) * (1 - v * 0.65);
           x = boxCx + (x - boxCx) * Math.max(0.42, this.fMouthScaleX) + this.fMouthShiftX;
-          y = topY + (y - topY) * this.fMouthScaleY - mouthForm * 4.2 * cornerLift;
+          y = this.fNeckless ? this.fLipY + (y - this.fJawY) * this.fMouthScaleY
+            : topY + (y - topY) * this.fMouthScaleY;
+          y -= mouthForm * 4.2 * cornerLift;
           y -= mouthX * (u - 0.5) * 4.8;
           this.applyHeadTransformInPlace(x, y, 0.76, 0.70, 0.05);
           x = this.tmpX;
@@ -2676,7 +2707,9 @@ export class Live2DWebGLRenderer {
         case PartRole.MOUTH_TONGUE: {
           const topY = b.y + b.h * 0.15;
           x = boxCx + (x - boxCx) * Math.max(0.5, this.fMouthScaleX * 0.95) + this.fMouthShiftX * 0.96;
-          y = topY + (y - topY) * (0.38 + mouthOpen * 0.8) + mouthOpen * 3.2 + mouthPucker * 2.2 - mouthX * (u - 0.5) * 3.6;
+          y = this.fNeckless ? this.fLipY + (y - this.fJawY) * this.fMouthScaleY
+            : topY + (y - topY) * (0.38 + mouthOpen * 0.8) + mouthOpen * 3.2;
+          y += mouthPucker * 2.2 - mouthX * (u - 0.5) * 3.6;
           this.applyHeadTransformInPlace(x, y, 0.76, 0.70, 0.05);
           x = this.tmpX;
           y = this.tmpY;
@@ -2765,13 +2798,21 @@ export class Live2DWebGLRenderer {
             const sideMult = isRightHand ? 1 : -1;
             const breathSwing = (breath - 0.5) * 0.048 * sideMult;
             const physicsSwing = p.ParamSkirtSway * 0.058 + bzRad * 0.25;
-            const bob = Math.sin(timeSec * 2.4 + part.hashPhase * 3.1) * 2.4;
-            // Match ARM_LIMB ±55° dance swing + dynamic stretch so glowsticks/fans/bowls NEVER detach from fists/palms!
-            const reach = Math.min(1, Math.hypot(x - pShX, y - pShY) / 180);
-            const stretch = 1 + Math.max(0, armSwing) * 0.1 * reach;
-            x = pShX + (x - pShX) * stretch;
-            y = pShY + (y - pShY) * stretch + bob;
-            const manualSwing = armSwing * 0.96 * sideMult + reach * reach * armSwing * 0.12 * sideMult;
+            // Evaluate the arm bend once at the grip, not at every pixel of
+            // a rigid prop. The handle follows the glove and the object keeps
+            // its original shape even at the peak of a wave.
+            const span = isRightHand ? this.fArmSpanR : this.fArmSpanL;
+            const fist = isRightHand ? this.fFistR : this.fFistL;
+            const gripX = fist ? fist.x + fist.w * (isRightHand ? 0.35 : 0.69) : rootX;
+            const gripY = fist ? fist.y + fist.h * 0.28 : rootY;
+            const reach = Math.min(1, Math.hypot(gripX - pShX, gripY - pShY) / span);
+            const extension = Math.max(0, armSwing) * 0.1 * reach;
+            const top = isRightHand ? anchors.armRTopY : anchors.armLTopY;
+            const h = isRightHand ? anchors.armRH : anchors.armLH;
+            const cuff = Math.max(0, Math.min(1, (gripY - top) / Math.max(1, h)));
+            x += gripX - rootX + (gripX - pShX) * extension + p.ParamRibbonSway * 9.5 * Math.pow(cuff, 1.65);
+            y += gripY - rootY + (gripY - pShY) * extension;
+            const manualSwing = armSwing * (0.96 + reach * reach * 0.16) * sideMult;
             this.rotate2DInPlace(x, y, pShX, pShY, breathSwing + physicsSwing + manualSwing);
             const locX = this.tmpX - pShX;
             const locY = this.tmpY - pShY;
