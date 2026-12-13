@@ -3,13 +3,15 @@
 import { build } from 'esbuild';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const [bridgeFile, name = 'onigiri-mc-rehearsal.html'] = process.argv.slice(2);
+const [bridgeFile, name = 'onigiri-mc-rehearsal.html', kind = 'poses', extra] = process.argv.slice(2);
+const speech = kind === 'speech';
+if (!['poses', 'speech'].includes(kind) || extra != null) throw Error('Choose poses or speech');
 if (!bridgeFile || basename(name) !== name || !/^[\w-]+\.html$/.test(name))
-  throw Error('Usage: node scripts/build-stage-rehearsal.mjs <path to the show server/avatarBridge.js> [name.html]');
+  throw Error('Usage: node scripts/build-stage-rehearsal.mjs <path to the show server/avatarBridge.js> [name.html] [poses|speech]');
 const { TARGET_CHARACTER_ID, MOTION_PRESETS, buildAvatarPartsPatch } = createRequire(import.meta.url)(resolve(bridgeFile));
 if (TARGET_CHARACTER_ID !== 'onigiri_mc') throw Error('Expected the onigiri host preset library.');
 const read = (path) => readFile(join(root, path), 'utf8');
@@ -22,7 +24,7 @@ for (const p of rig.parts) {
 }
 const scenes = [
   ['揮扇迎賓','greet_wave','happy','happy',['prop_matsuri_fan']],
-  ['側耳聆聽','listening','neutral','default',['arm_L_idle']],
+  ['側耳聆聽','listening','neutral','focused',[]],
   ['介紹嘉賓','introduce','happy','happy',[]],
   ['屏息等候','anticipation','tense','focused',[]],
   ['揭曉大獎','roof_open_hype','excited','surprised',['prop_matsuri_fan']],
@@ -41,18 +43,25 @@ const scenes = [
   if (!keyframes) throw Error('Missing cue ' + motionPreset);
   return { title, motionPreset, emotion, expression, keyframes, props: buildAvatarPartsPatch(propIds) };
 });
+const show = dirname(dirname(resolve(bridgeFile)));
+const preview = speech ? 'voice-rehearsal' : 'rehearsal';
 const { outputFiles, metafile } = await build({
-  entryPoints: [join(root, 'scripts/rehearsal.js')], bundle: true, write: false, minify: true,
+  entryPoints: [join(root, 'scripts/' + preview + '.js')], bundle: true, write: false, minify: true,
   metafile: true, target: 'es2022', format: 'iife', platform: 'browser', legalComments: 'none',
 });
 const bytes = Object.entries(Object.values(metafile.outputs)[0].inputs);
 if (bytes.some(([id, result]) => /mediapipe|stageCamera|fullBodyMocap/i.test(id) && result.bytesInOutput))
   throw Error('Preview must not contain capture logic');
-const payload = { id: pack.id, render: pack.render, props: pack.props, rig, scenes, nod: MOTION_PRESETS.name_nod };
-const page = (await read('scripts/rehearsal.html'))
+const programme = speech
+  ? await (await import('./voice-index.mjs')).voiceIndex(show, resolve(bridgeFile))
+  : { scenes, nod: MOTION_PRESETS.name_nod };
+const payload = { id: pack.id, render: pack.render, props: pack.props, rig, ...programme };
+const page = (await read('scripts/' + preview + '.html'))
   .replace('/*__PREVIEW_RUNTIME__*/', () => outputFiles[0].text.replaceAll('</script', '<\\/script'))
   .replace('/*__PRESENTATION__*/', () => JSON.stringify(payload).replaceAll('<', '\\u003c'));
-const output = join(root, 'exports', name);
-await mkdir(join(root, 'exports'), { recursive: true });
+const folder = speech ? join(show, 'artifacts') : join(root, 'exports');
+const output = join(folder, name);
+await mkdir(folder, { recursive: true });
 await writeFile(output, page, { flag: 'wx' });
-console.log('Private rehearsal', output, '·', scenes.length, 'scenes ·', rig.parts.length, 'parts');
+console.log('Private rehearsal', output, '·', speech ? Object.keys(programme.takes).length + ' takes' :
+  scenes.length + ' scenes', '·', rig.parts.length, 'parts');
