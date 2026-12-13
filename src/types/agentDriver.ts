@@ -1,6 +1,6 @@
 import type { ParamId } from './live2d.ts';
 
-export type AgentClientRole = 'studio' | 'pet';
+export type AgentClientRole = 'studio' | 'pet' | 'stage_primary' | 'preview';
 
 export type AgentTarget = 'primary' | 'studio' | 'pet' | 'all';
 

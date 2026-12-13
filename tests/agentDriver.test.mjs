@@ -165,7 +165,8 @@ test('resolveSafeExportPath and resolveSafeAudioPath block traversal, bad extens
   const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-driver-outside-'));
   try {
     fs.mkdirSync(path.join(tmpRoot, 'exports', 'audio'), { recursive: true });
-    fs.symlinkSync(outsideDir, path.join(tmpRoot, 'exports', 'escape-link'));
+    fs.symlinkSync(outsideDir, path.join(tmpRoot, 'exports', 'escape-link'),
+      process.platform === 'win32' ? 'junction' : 'dir');
 
     const validExport = resolveSafeExportPath(tmpRoot, 'exports/takes/clip1.webm');
     assert.equal(validExport, path.join(tmpRoot, 'exports', 'takes', 'clip1.webm'));
@@ -395,6 +396,89 @@ test('createAgentDriverCore enforces loopback, primary routing, capability disco
       audioBadRes
     );
     assert.equal(audioBadRes.statusCode, 400);
+  } finally {
+    await core.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('external stage priority is sticky and the generic queue cannot drive projection or preview', async () => {
+  const core = createAgentDriverCore({ projectRoot: REPO_ROOT });
+  try {
+    const first = new MockWs(), duplicate = new MockWs(), preview = new MockWs(), pet = new MockWs();
+    core.handleWsConnection(preview, 'preview');
+    assert.equal(core.getStatus().primaryClientId, null);
+    const studio = new MockWs();
+    core.handleWsConnection(studio, 'studio');
+    const id = core.handleWsConnection(first, 'stage_primary');
+    assert.ok(studio.sent.some(m => m.type === 'interrupt'));
+    core.handleWsConnection(pet, 'pet');
+    core.handleWsConnection(duplicate, 'stage_primary');
+    assert.equal(core.getStatus().primaryClientId, id);
+    assert.equal(duplicate.sent.at(-1).primary, false);
+    const res = makeMockRes();
+    await core.handleHttpRequest(makeMockReq({
+      method: 'POST', url: '/api/agent/perform', body: { speech: { text: 'silent test' } },
+    }), res);
+    assert.equal(res.statusCode, 503);
+    for (const socket of [first, duplicate, preview, pet])
+      assert.equal(socket.sent.some(m => m.type === 'perform'), false);
+    for (const target of ['all', 'pet', 'studio']) {
+      const targeted = makeMockRes();
+      await core.handleHttpRequest(makeMockReq({
+        method: 'POST', url: '/api/agent/perform', body: { target, speech: { audioUrl: 'example.wav' } },
+      }), targeted);
+      assert.equal(targeted.getJson().audioOwnerClientId, null);
+    }
+    for (const socket of [studio, pet]) {
+      const commands = socket.sent.filter(m => m.type === 'perform');
+      assert.equal(commands.length, 2);
+      assert.ok(commands.every(m => !m.allowAudio && !m.allowRecord));
+    }
+  } finally { await core.dispose(); }
+});
+
+test('idle clears cached parameters on reconnect', async () => {
+  const core = createAgentDriverCore({ projectRoot: REPO_ROOT });
+  try {
+    for (const body of [{ state: 'speaking', params: { ParamAngleX: 12 } }, { state: 'idle' }]) {
+      await core.handleHttpRequest(makeMockReq({
+        method: 'POST', url: '/api/agent/state', body,
+      }), makeMockRes());
+    }
+    const ws = new MockWs();
+    core.handleWsConnection(ws, 'studio');
+    assert.equal(ws.sent.at(-1).payload.state, 'idle');
+    assert.equal(ws.sent.at(-1).payload.params, undefined);
+  } finally { await core.dispose(); }
+});
+
+test('short audio probes, suffix ranges and aborted uploads leave a usable bridge', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-media-test-'));
+  const core = createAgentDriverCore({ projectRoot: tmpRoot });
+  try {
+    const dir = path.join(tmpRoot, 'exports', 'audio');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'short.wav'), '12345678');
+    for (const [range, status, expected] of [
+      ['bytes=0-65535', 206, '12345678'], ['bytes=-4', 206, '5678'],
+      ['bytes=8-', 416, ''], ['bytes=-', 400, ''],
+    ]) {
+      const res = makeMockRes();
+      const done = new Promise(resolve => res.once('finish', resolve));
+      await core.handleHttpRequest(makeMockReq({ range, url: '/api/agent/audio/short.wav' }), res);
+      await done;
+      assert.equal(res.statusCode, status);
+      assert.equal(res.getBuffer().toString(), expected);
+    }
+    const req = makeMockReq({ method: 'POST', url: '/api/agent/upload-export?path=test.webm' });
+    const response = makeMockRes();
+    const pending = core.handleHttpRequest(req, response);
+    req.emit('data', Buffer.from('incomplete'));
+    req.emit('aborted');
+    await pending;
+    assert.equal(response.ended, undefined);
+    assert.deepEqual(fs.readdirSync(path.join(tmpRoot, 'exports')), ['audio']);
   } finally {
     await core.dispose();
     fs.rmSync(tmpRoot, { recursive: true, force: true });

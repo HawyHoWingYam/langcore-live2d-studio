@@ -62,6 +62,14 @@ export interface FullBodyStepResult {
   params: Partial<ParamValues> | null;
   telemetry: TrackingTelemetry;
   decision: GestureDecision | null;
+  /** Only fresh measurements, never cached values. Used by manually controlled projections. */
+  measurements?: {
+    frameAt: number;
+    face: boolean;
+    hands?: ('L' | 'R')[];
+    pose?: boolean;
+    params: Partial<ParamValues>;
+  };
 }
 
 /**
@@ -145,7 +153,8 @@ export class FullBodyMocapTracker {
   public async start(
     videoEl: HTMLVideoElement,
     unsupportedMessage = 'Camera access is unavailable.',
-    poseMode: 'full' | 'upper' = 'full'
+    poseMode: 'full' | 'upper' = 'full',
+    options: { deviceId?: string; faceOnly?: boolean; requireBody?: boolean; cpuOnly?: boolean } = {}
   ): Promise<void> {
     this.stop();
     const session = this.sessionSeq;
@@ -166,7 +175,7 @@ export class FullBodyMocapTracker {
         video: {
           width: { ideal: idealW },
           height: { ideal: idealH },
-          facingMode: 'user',
+          ...(options.deviceId ? { deviceId: { exact: options.deviceId } } : { facingMode: 'user' }),
           frameRate: { ideal: 30 },
         },
         audio: false,
@@ -197,9 +206,10 @@ export class FullBodyMocapTracker {
           });
         let inst: FaceLandmarker;
         try {
-          inst = await makeFace('GPU');
+          inst = await makeFace(options.cpuOnly ? 'CPU' : 'GPU');
         } catch {
           if (session !== this.sessionSeq) return;
+          if (options.cpuOnly) throw new Error('CPU FaceLandmarker unavailable');
           inst = await makeFace('CPU');
         }
         if (session !== this.sessionSeq) {
@@ -211,7 +221,7 @@ export class FullBodyMocapTracker {
       if (session !== this.sessionSeq) return;
 
       // 2. GestureRecognizer (dual hands + built-in gesture classification — optional graceful degrade)
-      if (!this.gestureRecognizer) {
+      if (!options.faceOnly && !this.gestureRecognizer) {
         const makeGesture = (delegate: 'GPU' | 'CPU') =>
           vision.GestureRecognizer.createFromOptions(fileset, {
             baseOptions: { modelAssetPath: GESTURE_MODEL_LOCAL, delegate },
@@ -220,11 +230,11 @@ export class FullBodyMocapTracker {
           });
         let inst: GestureRecognizer | null = null;
         try {
-          inst = await makeGesture('GPU');
+          inst = await makeGesture(options.cpuOnly ? 'CPU' : 'GPU');
         } catch {
           try {
             if (session !== this.sessionSeq) return;
-            inst = await makeGesture('CPU');
+            if (!options.cpuOnly) inst = await makeGesture('CPU');
           } catch {
             inst = null;
           }
@@ -238,7 +248,7 @@ export class FullBodyMocapTracker {
       if (session !== this.sessionSeq) return;
 
       // 3. PoseLandmarker Lite (full/upper body — optional graceful degrade)
-      if (!this.poseLandmarker) {
+      if (!options.faceOnly && !this.poseLandmarker) {
         const makePose = (delegate: 'GPU' | 'CPU') =>
           vision.PoseLandmarker.createFromOptions(fileset, {
             baseOptions: { modelAssetPath: POSE_MODEL_LOCAL, delegate },
@@ -247,11 +257,11 @@ export class FullBodyMocapTracker {
           });
         let inst: PoseLandmarker | null = null;
         try {
-          inst = await makePose('GPU');
+          inst = await makePose(options.cpuOnly ? 'CPU' : 'GPU');
         } catch {
           try {
             if (session !== this.sessionSeq) return;
-            inst = await makePose('CPU');
+            if (!options.cpuOnly) inst = await makePose('CPU');
           } catch {
             inst = null;
           }
@@ -264,6 +274,9 @@ export class FullBodyMocapTracker {
       }
       if (session !== this.sessionSeq) return;
 
+      if (options.requireBody && (!this.poseLandmarker || !this.gestureRecognizer)) {
+        throw new Error('Selected tracking models unavailable');
+      }
       this.running = true;
       this.lastStepMs = performance.now();
       this.fpsTimestamp = this.lastStepMs;
@@ -348,6 +361,25 @@ export class FullBodyMocapTracker {
     return this.activePoseMode;
   }
 
+  /** Switching mapping on a live projection does not need another device open. */
+  public resetProjectionMode(mode: 'full' | 'upper', requireBody: boolean): boolean {
+    if (!this.running || (requireBody && (!this.poseLandmarker || !this.gestureRecognizer))) return false;
+    this.activePoseMode = mode;
+    this.groovePhase = 0;
+    this.prevWristX.clear();
+    this.lastHandObs = [];
+    this.lastPoseObs = null;
+    this.latestHandLandmarks = [];
+    this.latestPoseLandmarks = [];
+    this.latestFaceLandmarks = [];
+    this.prevArmL = this.prevArmR = 0;
+    this.filters.clear();
+    this.smoothed = {};
+    this.gestureMachine.reset();
+    this.resetDegradation();
+    return true;
+  }
+
   public getLandmarks(): Vec3Landmark[] {
     return this.latestFaceLandmarks;
   }
@@ -366,7 +398,7 @@ export class FullBodyMocapTracker {
 
   public step(
     config: FaceTrackingConfig,
-    options?: { petEyeCompensation?: boolean; availableParts?: ReadonlySet<string> }
+    options?: { petEyeCompensation?: boolean; availableParts?: ReadonlySet<string>; manualProjection?: boolean }
   ): FullBodyStepResult {
     if (!this.running || !this.video || !this.faceLandmarker || this.video.readyState < 2) {
       return {
@@ -395,7 +427,7 @@ export class FullBodyMocapTracker {
     const now = performance.now();
     if (this.video.currentTime === this.lastVideoTime) {
       return {
-        params: Object.keys(this.smoothed).length ? this.smoothed : null,
+        params: options?.manualProjection ? null : Object.keys(this.smoothed).length ? this.smoothed : null,
         decision: null,
         telemetry: {
           active: true,
@@ -430,7 +462,7 @@ export class FullBodyMocapTracker {
       this.fpsTimestamp = now;
 
       // FPS Watchdog: if < 24fps (including severe <0.5fps stalls) for 3+ consecutive seconds, gracefully step down heavy tasks
-      if (rawFps < 24) {
+      if (!options?.manualProjection && rawFps < 24) {
         if (this.lowFpsSinceMs === 0) this.lowFpsSinceMs = now;
         if (now - this.lowFpsSinceMs >= 3000) {
           this.lowFpsSinceMs = now;
@@ -461,6 +493,10 @@ export class FullBodyMocapTracker {
 
     const mirrorSign = config.mirror ? -1 : 1;
     const target: Partial<ParamValues> = {};
+    const manual = Boolean(options?.manualProjection);
+    const measurements: NonNullable<FullBodyStepResult['measurements']> = {
+      frameAt: now, face: hasFace, params: {},
+    };
     let faceCue: FaceCueObservation | null = null;
     let blinkL = 0;
     let blinkR = 0;
@@ -573,9 +609,11 @@ export class FullBodyMocapTracker {
       target.ParamAngleX = yawDeg;
       target.ParamAngleY = pitchDeg;
       target.ParamAngleZ = rollDeg;
-      target.ParamBodyAngleX = clamp(yawDeg * 0.36, -15, 15);
-      target.ParamBodyAngleY = clamp(pitchDeg * 0.22, -10, 10);
-      target.ParamBodyAngleZ = clamp(rollDeg * 0.4, -12, 12);
+      if (!manual) {
+        target.ParamBodyAngleX = clamp(yawDeg * 0.36, -15, 15);
+        target.ParamBodyAngleY = clamp(pitchDeg * 0.22, -10, 10);
+        target.ParamBodyAngleZ = clamp(rollDeg * 0.4, -12, 12);
+      }
       target.ParamEyeLOpen = eyeGaze.eyeLOpen;
       target.ParamEyeROpen = eyeGaze.eyeROpen;
       target.ParamEyeLSmile = config.mirror ? smileScoreR : smileScoreL;
@@ -609,15 +647,21 @@ export class FullBodyMocapTracker {
       } catch {
         gRes = null;
       }
-      if (gRes) {
+      if (!gRes) {
+        this.latestHandLandmarks = [];
+        this.lastHandObs = [];
+      } else {
         const handsOut: HandObservation[] = [];
         const lmLists: Vec3Landmark[][] = [];
         const count = gRes.landmarks?.length ?? 0;
         for (let i = 0; i < count; i++) {
           const lms = gRes.landmarks[i];
+          const handedness = gRes.handedness?.[i]?.[0];
+          if (manual && (!handedness || handedness.score < 0.55 || lms?.length < 21 ||
+              !Number.isFinite(lms?.[0]?.x) || !Number.isFinite(lms?.[0]?.y))) continue;
           lmLists.push(lms);
           const cat = gRes.gestures?.[i]?.[0];
-          const handed = gRes.handedness?.[i]?.[0]?.categoryName ?? 'Right';
+          const handed = handedness?.categoryName ?? 'Right';
           const rawSide: 'L' | 'R' = handed === 'Left' ? 'L' : 'R';
           const side: 'L' | 'R' = config.mirror ? rawSide : rawSide === 'L' ? 'R' : 'L';
           const wristX = lms[0]?.x ?? 0.5;
@@ -635,6 +679,7 @@ export class FullBodyMocapTracker {
         this.latestHandLandmarks = lmLists;
         this.lastHandObs = handsOut;
       }
+      measurements.hands = this.lastHandObs.map((hand) => hand.side);
     } else if (!allowHand) {
       this.latestHandLandmarks = [];
       this.lastHandObs = [];
@@ -655,7 +700,10 @@ export class FullBodyMocapTracker {
         pRes = null;
       }
       const plm = pRes?.landmarks?.[0];
-      if (plm && plm.length >= 29) {
+      const visible = (i: number) => Boolean(plm?.[i] && Number.isFinite(plm[i].y) &&
+        Number.isFinite(plm[i].x) && (plm[i].visibility ?? 1) >= 0.5);
+      measurements.pose = Boolean(plm && plm.length >= 29 && (!manual || (visible(11) && visible(12))));
+      if (plm && measurements.pose) {
         this.latestPoseLandmarks = plm;
         const lSh = plm[11];
         const rSh = plm[12];
@@ -718,7 +766,7 @@ export class FullBodyMocapTracker {
           bounceY = clamp((this.calibration.shoulderY - shMidY) / (shSpan * 0.36), -0.9, 0.9);
           const swayFactor = clamp(Math.abs(bodyRoll) / 7.5 + Math.abs(bounceY) * 0.7, 0, 1);
           this.groovePhase += dt * (4.2 + swayFactor * 3.8);
-          if (swayFactor > 0.14) {
+          if (!manual && swayFactor > 0.14) {
             const sideBias = bodyRoll / 10;
             legL = clamp((Math.max(0, sideBias) * 0.7 + Math.max(0, Math.sin(this.groovePhase)) * 0.45) * swayFactor, 0, 1);
             legR = clamp((Math.max(0, -sideBias) * 0.7 + Math.max(0, -Math.sin(this.groovePhase)) * 0.45) * swayFactor, 0, 1);
@@ -739,10 +787,12 @@ export class FullBodyMocapTracker {
         target.ParamBodyAngleY = bodyPitch;
         target.ParamBodyAngleZ = bodyRoll;
         target.ParamBodyY = bounceY;
-        target.ParamArmL = mappedArmL;
-        target.ParamArmR = mappedArmR;
-        target.ParamLegL = legL;
-        target.ParamLegR = legR;
+        if (!manual || visible(config.mirror ? 16 : 15)) target.ParamArmL = mappedArmL;
+        if (!manual || visible(config.mirror ? 15 : 16)) target.ParamArmR = mappedArmR;
+        // In a manual upper-body projection the operator never supplied a
+        // foot position. Studio preview can still synthesize its dance steps.
+        if (!manual || (config.poseMode === 'full' && visible(config.mirror ? 28 : 27))) target.ParamLegL = legL;
+        if (!manual || (config.poseMode === 'full' && visible(config.mirror ? 27 : 28))) target.ParamLegR = legR;
       } else {
         this.latestPoseLandmarks = [];
         this.lastPoseObs = null;
@@ -766,12 +816,20 @@ export class FullBodyMocapTracker {
     }
 
     // --- 4. Gesture & Alive Hat State Machine ---
-    const decision = this.gestureMachine.step(now, dt, this.lastHandObs, this.lastPoseObs, faceCue, {
+    // Projection mode reserves discrete swaps and hat actions for the director.
+    const decision = manual ? null : this.gestureMachine.step(now, dt, this.lastHandObs, this.lastPoseObs, faceCue, {
       autoGestureSwap: config.autoGestureSwap,
       micLocked: config.micLocked,
       availableParts: options?.availableParts,
     });
-    Object.assign(target, decision.paramOverrides);
+    if (decision) Object.assign(target, decision.paramOverrides);
+    if (manual && !measurements.pose) {
+      delete target.ParamBodyY;
+      delete target.ParamLegL;
+      delete target.ParamLegR;
+      delete target.ParamArmL;
+      delete target.ParamArmR;
+    }
 
     // --- 5. Per-channel One-Euro Filtering ---
     const baseMinCutoff = 0.65 + (1 - config.smoothing) * 3.8;
@@ -779,6 +837,7 @@ export class FullBodyMocapTracker {
 
     for (const key of Object.keys(target) as ParamId[]) {
       const val = target[key]!;
+      if (!Number.isFinite(val)) continue;
       let f = this.filters.get(key);
       const isSnappy = key.includes('Eye') || key.includes('Mouth') || key.includes('Hat') || key.includes('Arm');
       const minC = isSnappy ? baseMinCutoff * 1.6 : baseMinCutoff;
@@ -790,10 +849,12 @@ export class FullBodyMocapTracker {
         f.setParams(minC, beta);
       }
       this.smoothed[key] = f.filter(val, dt);
+      if (manual) measurements.params[key] = this.smoothed[key];
     }
 
     return {
-      params: Object.keys(this.smoothed).length > 0 ? this.smoothed : null,
+      params: manual ? measurements.params : Object.keys(this.smoothed).length > 0 ? this.smoothed : null,
+      measurements: manual ? measurements : undefined,
       decision,
       telemetry: {
         active: true,
@@ -810,8 +871,8 @@ export class FullBodyMocapTracker {
         poseDetected: this.latestPoseLandmarks.length > 0,
         handConfidence: this.lastHandObs.length > 0 ? 0.92 : 0,
         poseConfidence: this.lastPoseObs?.confidence ?? 0,
-        activeGesture: decision.gesture,
-        activeGestureLabel: decision.gestureLabel,
+        activeGesture: decision?.gesture,
+        activeGestureLabel: decision?.gestureLabel,
         degradedLevel: this.degradedLevel,
       },
     };

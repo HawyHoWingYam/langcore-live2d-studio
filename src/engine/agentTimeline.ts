@@ -36,13 +36,18 @@ export function evaluateAgentKeyframes(
   keyframes: readonly AgentKeyframe[],
   tSec: number
 ): Partial<Record<ParamId, number>> {
-  if (!keyframes.length) return {};
+  return compileAgentKeyframes(keyframes)(tSec);
+}
+
+/** Sort and index a cue once, outside of the rendering loop. */
+export function compileAgentKeyframes(
+  keyframes: readonly AgentKeyframe[]
+): (time: number) => Partial<Record<ParamId, number>> {
+  if (!keyframes.length) return () => ({});
 
   const sorted = [...keyframes]
     .filter((kf) => Number.isFinite(kf.t) && kf.params && typeof kf.params === 'object')
     .sort((a, b) => a.t - b.t);
-
-  if (!sorted.length) return {};
 
   const channels = new Map<ParamId, ChannelPoint[]>();
   for (const kf of sorted) {
@@ -65,6 +70,10 @@ export function evaluateAgentKeyframes(
     }
   }
 
+  return (tSec) => sampleChannels(channels, tSec);
+}
+
+function sampleChannels(channels: Map<ParamId, ChannelPoint[]>, tSec: number) {
   const out: Partial<Record<ParamId, number>> = {};
   const t = Number.isFinite(tSec) ? Math.max(0, tSec) : 0;
 

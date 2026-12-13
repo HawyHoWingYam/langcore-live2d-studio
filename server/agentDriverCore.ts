@@ -366,6 +366,10 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
     let latestStudio: ConnectedClient | null = null;
     for (const c of clients.values()) {
       if (c.ws.readyState !== WS_OPEN) continue;
+      // The explicitly elected parent owns the MC bus. New pets and previews
+      // must never become audio owners while it remains connected.
+      if (c.role === 'stage_primary') return c.clientId;
+      if (c.role === 'preview') continue;
       if (c.role === 'pet') latestPet = c;
       else latestStudio = c;
     }
@@ -377,6 +381,17 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
     if (nextPrimary === primaryClientId) return;
     const prevPrimary = primaryClientId;
     primaryClientId = nextPrimary;
+    if (nextPrimary && clients.get(nextPrimary)?.role === 'stage_primary') {
+      // An explicitly targeted client may already be playing or queued even
+      // when it is not the generic primary. Silence it before stage admission.
+      for (const client of clients.values()) {
+        if (client.role === 'pet' || client.role === 'studio') {
+          safeSend(client.ws, { type: 'interrupt', requestId: '', resetState: false });
+        }
+      }
+      activeRequestId = null;
+      queueLength = 0;
+    }
     if (prevPrimary && prevPrimary !== skipNotifyClientId) {
       const prev = clients.get(prevPrimary);
       if (prev) safeSend(prev.ws, { type: 'role:primary', primary: false });
@@ -390,14 +405,16 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
   function resolveTargets(target: AgentTarget): ConnectedClient[] {
     const openClients = Array.from(clients.values()).filter((c) => c.ws.readyState === WS_OPEN);
     if (openClients.length === 0) return [];
-    if (target === 'all') return openClients;
+    // The parent-clocked stage uses its own bounded postMessage channel.
+    // Keep it off the generic queue, including state broadcasts.
+    if (target === 'all') return openClients.filter((c) => c.role === 'pet' || c.role === 'studio');
     if (target === 'pet') return openClients.filter((c) => c.role === 'pet');
     if (target === 'studio') return openClients.filter((c) => c.role === 'studio');
     // default 'primary'
     reconcilePrimary();
     if (!primaryClientId) return [];
     const primary = clients.get(primaryClientId);
-    return primary && primary.ws.readyState === WS_OPEN ? [primary] : [];
+    return primary && primary.role !== 'stage_primary' && primary.ws.readyState === WS_OPEN ? [primary] : [];
   }
 
   function getStatus(): AgentStatusResponse {
@@ -444,7 +461,7 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
     });
 
     // If an agent already configured semantic state/props before this tab connected, sync it once
-    if (cachedStatePatch) {
+    if (cachedStatePatch && (role === 'studio' || role === 'pet')) {
       safeSend(ws, {
         type: 'state',
         requestId: cachedStatePatch.requestId ?? nextRequestId('sync'),
@@ -467,7 +484,7 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
         return;
       }
 
-      if (msg.type === 'event') {
+      if (msg.type === 'event' && entry.role !== 'preview' && clients.has(clientId)) {
         const evt: AgentRuntimeEvent = {
           clientId,
           role: entry.role,
@@ -533,18 +550,29 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
     await new Promise<void>((resolve) => {
       const wsStream = createWriteStream(tmpTarget);
 
-      const fail = async (status: number, message: string) => {
+      const fail = async (status: number, message: string, disconnected = false) => {
         if (aborted) return;
         aborted = true;
-        wsStream.destroy();
+        // On Windows the file may still be opening. Close before unlink.
+        if (!wsStream.closed) {
+          await new Promise<void>((done) => {
+            wsStream.once('close', done);
+            wsStream.destroy();
+          });
+        }
         try {
           await unlink(tmpTarget);
         } catch {
           // ignore cleanup failure
         }
-        sendJson(res, status, { ok: false, error: message });
+        if (!disconnected && !res.destroyed) sendJson(res, status, { ok: false, error: message });
         resolve();
       };
+
+      req.once('aborted', () => void fail(400, 'Upload aborted', true));
+      res.once('close', () => {
+        if (!req.complete && !res.writableEnded) void fail(400, 'Upload closed', true);
+      });
 
       req.on('data', (chunk: Buffer | string) => {
         if (aborted) return;
@@ -636,10 +664,16 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'no-store');
 
-    if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
-      const [startStr, endStr] = rangeHeader.replace(/^bytes=/, '').split('-');
-      const start = startStr ? Number.parseInt(startStr, 10) : 0;
-      const end = endStr ? Number.parseInt(endStr, 10) : stat.size - 1;
+    if (rangeHeader) {
+      const range = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+      if (!range || (!range[1] && !range[2])) {
+        res.statusCode = 400;
+        res.end();
+        return;
+      }
+      const [, startStr, endStr] = range;
+      const start = startStr ? Number(startStr) : Math.max(0, stat.size - Number(endStr));
+      const end = startStr && endStr ? Math.min(stat.size - 1, Number(endStr)) : stat.size - 1;
       if (
         !Number.isFinite(start) ||
         !Number.isFinite(end) ||
@@ -739,8 +773,9 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
       }
 
       // Guarantee single audio/recording owner even when targeting `'all'` or multiple clients
-      const audioOwnerId =
-        targets.find((c) => c.clientId === primaryClientId)?.clientId ?? targets[0].clientId;
+      const stageActive = primaryClientId && clients.get(primaryClientId)?.role === 'stage_primary';
+      const audioOwnerId = stageActive ? null :
+        (targets.find((c) => c.clientId === primaryClientId)?.clientId ?? targets[0].clientId);
 
       let deliveredTo = 0;
       for (const client of targets) {
@@ -795,6 +830,7 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
       cachedStatePatch = {
         ...cachedStatePatch,
         ...payload,
+        params: payload.params ?? (payload.state === 'idle' ? undefined : cachedStatePatch?.params),
         props: payload.props
           ? { ...(cachedStatePatch?.props ?? {}), ...payload.props }
           : cachedStatePatch?.props,

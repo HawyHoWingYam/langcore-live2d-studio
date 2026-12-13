@@ -3142,6 +3142,21 @@ export class Live2DWebGLRenderer {
     this.cachedVao = null;
   }
 
+  /** One readback on load/restore only. A successful fetch is not a rendered frame. */
+  public hasVisibleFrame(): boolean {
+    const gl = this.gl;
+    if (this.disposed || this.contextLost || gl.isContextLost() || !this.parts.length) return false;
+    const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+    if (w < 2 || h < 2) return false;
+    const pixels = new Uint8Array(w * h * 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    let opaque = 0;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i] >= 12 && ++opaque >= 16) return true;
+    }
+    return false;
+  }
+
   public isOpaqueAtClientPoint(
     clientX: number,
     clientY: number,

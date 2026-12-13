@@ -1,0 +1,127 @@
+import { VOWEL_PRESETS } from '../types/live2d.ts';
+import type { Viseme } from './viseme.ts';
+
+export interface StageSegment {
+  lang: 'yue' | 'ja' | 'en';
+  text: string;
+  startMs?: number;
+  endMs?: number;
+  /** Optional reviewed Cantonese syllables, one per Han character. */
+  jyutping?: string;
+  /** Optional actual clip-relative vowel boundaries from production. */
+  visemes?: { startMs: number; endMs: number; viseme: Viseme }[];
+}
+
+type Mark = { startMs: number; endMs: number; viseme: Viseme | null };
+const vowels = new Map(VOWEL_PRESETS.map((item) => [item.id, item.params]));
+const clean = (s: string) => s.replace(/\[\/?(?:JA|YUE|EN)\]/gi, '').trim();
+
+// Keep language switches separate. A kana segment must never change the
+// interpretation of the neighbouring Cantonese words or pronounce "[JA]".
+export function speechSegments(text: string, supplied?: StageSegment[]): StageSegment[] {
+  if (Array.isArray(supplied) && supplied.length) {
+    return supplied.slice(0, 256).filter((s) => typeof s?.text === 'string')
+      .map((s) => ({ ...s, text: clean(s.text.slice(0, 2048)) })).filter((s) => s.text);
+  }
+  const segments: StageSegment[] = [];
+  let language: StageSegment['lang'] | undefined;
+  for (const token of text.slice(0, 4096).split(/(\[\/?(?:JA|YUE|EN)\])/gi)) {
+    if (/^\[\//.test(token)) { language = undefined; continue; }
+    if (/^\[(?:JA|YUE|EN)\]$/i.test(token)) {
+      language = token.slice(1, -1).toLowerCase() as StageSegment['lang'];
+      continue;
+    }
+    for (const clause of token.split(/(?<=[。！？!?\n])/u)) {
+      if (!clause.trim()) continue;
+      const lang = language ?? (/[ぁ-ヿ]/u.test(clause) ? 'ja' : /[\u3400-\u9fff]/u.test(clause) ? 'yue' : 'en');
+      segments.push({ lang, text: clean(clause) });
+    }
+  }
+  return segments;
+}
+
+function kanaVowel(c: string): Viseme | null {
+  const kana = c >= 'ァ' && c <= 'ヶ' ? String.fromCharCode(c.charCodeAt(0) - 96) : c;
+  if ('あぁかがさざただなはばぱまやゃらわ'.includes(kana)) return 'A';
+  if ('いぃきぎしじちぢにひびぴみり'.includes(kana)) return 'I';
+  if ('うぅくぐすずつづぬふぶぷむゆゅる'.includes(kana)) return 'U';
+  if ('えぇけげせぜてでねへべぺめれ'.includes(kana)) return 'E';
+  if ('おぉこごそぞとどのほぼぽもよょろを'.includes(kana)) return 'O';
+  return null;
+}
+
+function approximate(segment: StageSegment): { weight: number; viseme: Viseme | null }[] {
+  const syllables = typeof segment.jyutping === 'string' ? segment.jyutping.trim().toLowerCase().split(/\s+/) : [];
+  let i = 0;
+  const units: { weight: number; viseme: Viseme | null }[] = [];
+  for (const token of segment.text.match(/[a-z]+|\S/giu) ?? []) {
+    if (/^[a-z]/i.test(token)) {
+      const groups = token.match(/[aeiouy]+/gi) ?? [''];
+      for (const group of groups) {
+        const first = group[0]?.toUpperCase();
+        units.push({ weight: 0.9, viseme: first === 'Y' ? 'I' : (first as Viseme) ?? null });
+      }
+    } else if (/[，、,.!?。！？…]/u.test(token)) {
+      units.push({ weight: /[，、,]/.test(token) ? 0.65 : 1.25, viseme: 'REST' });
+    } else if (segment.lang === 'yue' && /[\u3400-\u9fff]/u.test(token)) {
+      const syllable = syllables[i++] ?? '';
+      const v = syllable.match(/aa|yu|oe|eo|[aiueo]/)?.[0];
+      const viseme = v === 'yu' ? 'U' : v === 'oe' || v === 'eo' ? 'O' : (v?.[0].toUpperCase() as Viseme | undefined);
+      // Unannotated Han text uses envelope-only, never a guessed Mandarin reading.
+      units.push({ weight: 1, viseme: viseme ?? null });
+    } else {
+      units.push({ weight: segment.lang === 'ja' ? 0.85 : 1, viseme: kanaVowel(token) });
+    }
+  }
+  return units;
+}
+
+export function buildStageMouthMarks(text: string, durationMs: number, supplied?: StageSegment[]): Mark[] {
+  if (!(durationMs > 0 && Number.isFinite(durationMs))) return [];
+  const segments = speechSegments(text, supplied);
+  const parts = segments.map((span) => {
+    const units = approximate(span);
+    return { span, units, weight: units.reduce((acc, unit) => acc + unit.weight, 0) || 1 };
+  });
+  const marks: Mark[] = [];
+  let start = 0;
+  let remaining = parts.reduce((acc, part) => acc + part.weight, 0);
+  for (const { span, units, weight } of parts) {
+    if (Number.isFinite(span.startMs)) start = Math.max(start, span.startMs!);
+    const end = Math.min(durationMs, Number.isFinite(span.endMs) ? span.endMs!
+      : start + (durationMs - start) * weight / remaining);
+    remaining -= weight;
+    if (end <= start) continue;
+    if (Array.isArray(span.visemes) && span.visemes.length > 0) {
+      for (const m of span.visemes.slice(0, 1024)) {
+        if (m && vowels.has(m.viseme) && m.startMs >= start && m.endMs <= end && m.endMs > m.startMs)
+          marks.push({ startMs: m.startMs, endMs: m.endMs, viseme: m.viseme });
+      }
+    } else {
+      const scale = (end - start) / weight;
+      for (const unit of units) {
+        const ms = unit.weight * scale;
+        marks.push({ startMs: start, endMs: start + ms, viseme: unit.viseme });
+        start += ms;
+      }
+    }
+    start = end;
+  }
+  return marks;
+}
+
+export function stageMouth(marks: Mark[], ms: number, level: number) {
+  const energy = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+  if (energy < 0.025) return { ...vowels.get('REST')! };
+  const mark = marks.find((m) => m.startMs <= ms && ms < m.endMs);
+  // Even approximate timing must follow the real output. An audible vowel at
+  // a guessed pause still moves, and silence always closes the mouth.
+  const shape = mark?.viseme && mark.viseme !== 'REST' ? vowels.get(mark.viseme) : undefined;
+  return {
+    ParamMouthOpenY: Math.min(1, Math.sqrt(energy) * (shape ? 0.21 + 0.84 * (shape.ParamMouthOpenY ?? 0) : 0.87)),
+    ParamMouthForm: shape?.ParamMouthForm ?? 0.24 + energy * 0.2,
+    ParamMouthFunnel: shape?.ParamMouthFunnel ?? energy * 0.14,
+    ParamMouthPucker: shape?.ParamMouthPucker ?? 0,
+    ParamMouthX: 0,
+  };
+}
