@@ -6,6 +6,9 @@ import { usesCamera, type StageMode } from './stagePerformance.ts';
 
 const STALE_MS = 250;
 const REARM_MS = 1500;
+// If a detector never produces even a timely negative result, allow one
+// extra interval for its first inference after the models have loaded.
+const FIRST_RESULT_LIMIT_MS = 2 * REARM_MS;
 type Channel = 'frame' | 'face' | 'leftHand' | 'rightHand' | 'pose' | 'leftFoot' | 'rightFoot';
 type FreshMeasurements = NonNullable<FullBodyStepResult['measurements']>;
 
@@ -14,6 +17,8 @@ type FreshMeasurements = NonNullable<FullBodyStepResult['measurements']>;
 export class StageObservations {
   readonly held: Partial<ParamValues> = {};
   private seen: Partial<Record<Channel, number>> = {};
+  private firstCheck: Partial<Record<'face' | 'pose', number>> = {};
+  private modelsReadyAt?: number;
   private present = new Set<Channel>();
   private blocked = new Set<Channel>();
   // Allow normal interleaving when a hand is first seen. After a loss,
@@ -30,10 +35,15 @@ export class StageObservations {
   // the camera clock or apply an older result for the same detector.
   private accepted = { all: -1, face: -1, hand: -1, pose: -1 };
 
-  constructor(mode: StageMode, now: number) {
+  constructor(mode: StageMode, now: number, loading = false) {
     this.startedAt = now;
     this.sampleStart = now;
     this.mode = mode;
+    if (!loading) this.modelsReadyAt = now;
+  }
+
+  modelsReady(now: number) {
+    this.modelsReadyAt ??= now;
   }
 
   private age(key: Channel, now: number): number | null {
@@ -42,6 +52,9 @@ export class StageObservations {
   }
 
   private observe(key: Channel, valid: boolean, at: number) {
+    // An empty image counts as a check, never as a sighting. Alternating
+    // hand frames and skipped pose inference must not arm another detector.
+    if (key === 'face' || key === 'pose') this.firstCheck[key] ??= at;
     if (key === 'leftHand' || key === 'rightHand') {
       const previous = this.seen[key];
       if (!valid) this.armValidFrom[key] = Infinity;
@@ -56,7 +69,13 @@ export class StageObservations {
   private checkLatch(now: number) {
     if (now - (this.seen.frame ?? this.startedAt) >= REARM_MS) this.blocked.add('frame');
     for (const key of ['face', 'pose'] as const) {
-      if ((this.age(key, now) ?? 0) >= REARM_MS) this.blocked.add(key);
+      if (key === 'pose' && this.mode === 'face') continue;
+      const since = this.seen[key] ?? this.firstCheck[key];
+      // Re-check before accepting this frame. The first person entering
+      // after a long blank interval cannot silently take control.
+      if (since !== undefined ? Math.round(now - since) >= REARM_MS :
+          this.modelsReadyAt !== undefined && now - this.modelsReadyAt >= FIRST_RESULT_LIMIT_MS)
+        this.blocked.add(key);
     }
   }
 
@@ -284,7 +303,7 @@ export class StageCamera {
           if (!current()) { await ready; return; }
           // Other detectors continue on the same stream while an expired
           // worker reloads. Don't start a frame-loss clock with no active slot.
-          this.data = this.inference.acceptingFrames ? new StageObservations(mode, now) : null;
+          this.data = this.inference.acceptingFrames ? new StageObservations(mode, now, true) : null;
           this.startupTimer = setTimeout(() => {
             if (current()) this.fault('camera-start-timeout');
           }, 20_000);
@@ -292,7 +311,8 @@ export class StageCamera {
           if (!current()) return;
           if (this.startupTimer !== null) clearTimeout(this.startupTimer);
           this.startupTimer = null;
-          this.data ??= new StageObservations(mode, performance.now());
+          if (this.data) this.data.modelsReady(performance.now());
+          else this.data = new StageObservations(mode, performance.now());
         } else {
           if (!this.tracker.resetProjectionMode(cfg.poseMode, !faceOnly)) return this.fault('body-model-unavailable');
           this.data = new StageObservations(mode, performance.now());

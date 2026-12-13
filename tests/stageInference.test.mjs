@@ -314,6 +314,88 @@ test('a wedged worker stays latched until manual rearm and cannot keep the new c
   assert.equal(h.camera.sample(), undefined);
 });
 
+test('an initially blank camera cannot hand control to a late arrival until the operator reconnects', async t => {
+  const h = harness(t);
+  const boot = h.camera.configure('face', { startCamera: true, deviceId: 'camera-1' });
+  await h.flush();
+  const worker = h.workers[0];
+  h.video.tick(5500); // No acquisition deadline while the model is loading.
+  assert.equal(h.camera.data, null);
+  worker.ready();
+  await boot;
+  const tick = (ms, result = { face: false, params: {} }) => {
+    h.video.tick(ms);
+    worker.result(worker.last('frame'), result);
+  };
+  const state = () => h.camera.data.status(h.clock.now);
+  tick(950); // Model warm-up before its first usable response.
+  for (let i = 0; i < 29; i++) tick(50);
+  assert.deepEqual(state().rearm, []);
+  tick(50);
+  assert.deepEqual(state().rearm, ['face']);
+  assert.equal(state().faceAgeMs, null);
+  for (let i = 0; i < 30; i++) tick(50);
+  tick(50, sample(20));
+  assert.equal(state().face, true);
+  assert.deepEqual(state().warning.split(','), ['low-fps', 'rearm:face']); // 20 Hz camera remains open.
+  assert.deepEqual(h.camera.sample(), {});
+  await h.camera.configure('face', {});
+  await h.camera.configure('face', { calibrate: true });
+  assert.equal(worker.last('calibrate'), undefined);
+  assert.match(h.reports.at(-1)[2].warning, /calibration-unavailable/);
+  tick(50, sample(-11));
+  assert.deepEqual(h.camera.sample(), {});
+  assert.equal(h.camera.mode, 'face');
+  assert.equal(h.streams[0].track.stops, 0);
+  await h.start();
+  tick(50, sample(-8));
+  assert.deepEqual(state().rearm, []);
+  assert.equal(h.camera.sample().ParamAngleX, -8);
+  assert.equal(h.workers.length, 1);
+  assert.equal(h.streams.length, 1);
+});
+
+test('missing first shoulders or face lock independently, absent hands cannot lock an active shoulder or face', () => {
+  for (const missing of ['face', 'pose']) {
+    const data = new StageObservations('full', 0);
+    const frame = (at, recovered = false) => {
+      const observation = (detector, info) => data.record({ detector, frameAt: at, face: false,
+        params: {}, ...info }, 30, at);
+      observation('hand', { hands: recovered ? ['L', 'R'] : ['L'] });
+      observation('pose', { pose: recovered || missing !== 'pose',
+        params: { ParamBodyAngleX: recovered ? 7 : 2, ParamArmL: 0.6, ParamArmR: -0.8 } });
+      observation('face', { face: recovered || missing !== 'face', params: { ParamAngleX: recovered ? 11 : 5 } });
+    };
+    for (let at = 50; at < 1550; at += 50) frame(at);
+    assert.equal(data.held.ParamArmR, undefined);
+    // Do not poll status first. The very first positive response can itself
+    // cross the deadline and must not slip in before the next warning tick.
+    frame(1550, true);
+    const report = data.status(1550);
+    assert.deepEqual(report.rearm, [missing]);
+    assert.ok(report.face && report.pose && report.leftHand && report.rightHand);
+    if (missing === 'face') {
+      assert.deepEqual(data.held, { ParamBodyAngleX: 7, ParamArmL: 0.6, ParamArmR: -0.8 });
+    } else {
+      assert.deepEqual(data.held, { ParamAngleX: 11 });
+    }
+  }
+});
+
+test('a detector returning only stale frames cannot stay armed indefinitely alongside a healthy peer', () => {
+  const data = new StageObservations('upper', 0);
+  for (let at = 100; at <= 3000; at += 100) {
+    data.record({ detector: 'face', frameAt: at, ...sample(6) }, 30, at);
+    if (at >= 400) data.record({ detector: 'pose', face: false, pose: true,
+      frameAt: at - 300, params: { ParamBodyAngleX: 8 } }, 30, at);
+  }
+  assert.deepEqual(data.status(3000).rearm, ['pose']);
+  data.record({ detector: 'pose', face: false, pose: true,
+    frameAt: 3050, params: { ParamBodyAngleX: 9 } }, 30, 3050);
+  assert.equal(data.status(3050).pose, true);
+  assert.deepEqual(data.held, { ParamAngleX: 6 });
+});
+
 // A single worker can stop replying while its peers keep the camera clock
 // fresh. The fixture uses the same per-detector alternation as the projection.
 async function staleSlot(t, detector, age = 1500) {
@@ -364,8 +446,10 @@ test('manual rearm replaces only the expired pose owner, keeping healthy face an
   assert.deepEqual(h.active(), [face, hand, next]);
   assert.equal(h.streams.length, 1);
   assert.equal(h.streams[0].track.stops, 0);
-  h.tick();
-  h.tick();
+  // Warm replacement may exceed both deadlines. The surviving detectors
+  // remain live without starting the new pose model's acquisition clock.
+  for (let i = 0; i < 40; i++) h.tick(100);
+  assert.deepEqual(h.camera.data.status(h.clock.now).rearm, []);
   assert.equal(h.camera.sample().ParamAngleX, 7);
   assert.equal(h.camera.data.status(h.clock.now).leftHand, true);
   assert.equal(h.camera.sample().ParamArmL, undefined);

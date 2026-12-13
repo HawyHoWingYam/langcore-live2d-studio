@@ -111,12 +111,15 @@ function visualMotion(message: Acting, start: number, previous: ParamValues): Mo
   return { start, id: message.motionPreset ?? '', duration, sample: keys.length ? compileAgentKeyframes(keys) : undefined };
 }
 
-function animate(out: ParamValues, motion: Motion, ms: number, strength: number) {
+function animate(out: ParamValues, motion: Motion, ms: number, strength: number, bodyOnly: boolean) {
   if (ms > motion.duration + 300) return;
   const weight = sigmoid(clamp((motion.duration + 300 - ms) / 300, 0, 1));
   if (motion.sample) {
     const values = motion.sample(ms / 1000);
     for (const id of Object.keys(values) as ParamId[]) {
+      // A face-only operator owns the entire head, even between landmarks.
+      // Keep the authored torso and arms without driving eyes, legs or hats.
+      if (bodyOnly && !/^Param(Body|Arm)/.test(id)) continue;
       // Preserve explicit facial targets and beat timings. The same gesture
       // can be reserved or expansive without reauthoring its keyframes.
       const scale = /^Param(Angle|Body|Arm|Leg|Hat)/.test(id) ? 0.26 + 0.74 * strength : 1;
@@ -128,31 +131,34 @@ function animate(out: ParamValues, motion: Motion, ms: number, strength: number)
   const accent = strength * Math.sin(Math.PI * t) * weight;
   switch (motion.id) {
     case 'listening':
-      out.ParamAngleZ += 7 * accent;
+      if (!bodyOnly) out.ParamAngleZ += 7 * accent;
       out.ParamBodyAngleY += 3.4 * accent;
       break;
     case 'anticipation':
-      out.ParamAngleY -= 4 * accent;
+      if (!bodyOnly) out.ParamAngleY -= 4 * accent;
       out.ParamBodyY -= 0.13 * accent;
       break;
     case 'introduce':
       out.ParamBodyAngleX -= 6 * accent;
+      if (bodyOnly) break;
       out.ParamAngleX -= 8 * accent;
       out.ParamEyeBallX -= 0.32 * Math.min(1, t * 8) * weight;
       break;
     case 'photo':
+      if (bodyOnly) break;
       out.ParamAngleZ += 4 * Math.min(1, t * 5) * weight;
       out.ParamEyeLSmile = out.ParamEyeRSmile = 0.6;
       break;
     case 'congrats_bow':
     case 'hat_tip_bow':
-      out.ParamAngleY -= 8 * accent;
       out.ParamBodyAngleY -= 6 * accent;
+      if (bodyOnly) break;
+      out.ParamAngleY -= 8 * accent;
       out.ParamHatLift = 0.4 * accent;
       break;
     case 'greet_wave':
       out.ParamArmL += (0.6 + Math.cos(t * Math.PI * 5) * 0.3) * accent;
-      out.ParamAngleZ += 4 * accent;
+      if (!bodyOnly) out.ParamAngleZ += 4 * accent;
       break;
   }
 }
@@ -286,6 +292,7 @@ export class StagePerformance {
     const cue = this.cue;
     const dt = clamp(elapsed, 0.001, 0.05);
     const camera = usesCamera(this.mode);
+    const animateBody = !camera || this.mode === 'face';
     const reading = cue?.reading;
     const lively = this.style;
     const g = this.gaze;
@@ -327,7 +334,7 @@ export class StagePerformance {
       if (this.emotion === 'tense') out.ParamAngleY -= 2.3 * cadence;
       if (closed) out.ParamAngleZ += 5.6 * closed * cadence;
     }
-    if (!camera || this.mode === 'face') {
+    if (animateBody) {
       const x = camera ? (held?.ParamAngleX ?? 0) / 24 : g.x * (reading ? 0.25 : 1);
       out.ParamBodyAngleX = x * 7.8 + cadence * sway * 0.8;
       out.ParamBodyAngleZ = -x * 3.5 + sway * cadence;
@@ -343,11 +350,11 @@ export class StagePerformance {
       if (id === 'ParamEyeLOpen' && this.expression === 'amused') out[id] = 1 - closed;
       if (id === 'ParamCheek') out[id] += lively.warmth;
     }
-    if (cue && !reading && !camera) animate(out, cue.motion, ms, lively.amplitude);
+    if (cue && !reading && animateBody) animate(out, cue.motion, ms, lively.amplitude, camera);
     if (this.gesture) {
       const age = now - this.gesture.start;
       if (age > this.gesture.duration + 300) this.gesture = null;
-      else if (!reading && !camera) animate(out, this.gesture, age, lively.amplitude);
+      else if (!reading && animateBody) animate(out, this.gesture, age, lively.amplitude, camera);
     }
     if (camera) Object.assign(out, held);
     if (camera && held) {

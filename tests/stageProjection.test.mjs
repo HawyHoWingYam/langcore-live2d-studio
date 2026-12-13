@@ -214,6 +214,61 @@ test('dramatic eye sprites never hide live eyes or accompany a name and cue gest
   }
 });
 
+test('face mode accepts photo arms and torso from controls or a cue, with head and speech still live', () => {
+  const pose = { ParamArmL: 0.8, ParamArmR: 0.34, ParamBodyAngleZ: 3,
+    ParamAngleX: 18, ParamAngleZ: 6, ParamEyeBallX: -1, ParamEyeLOpen: 0, ParamLegL: 1, ParamHatLift: 1,
+    ParamMouthOpenY: 0 };
+  const photo = { motionPreset: 'photo', props: { arm_L_finger_heart: true },
+    keyframes: [{ t: 0.45, params: pose }, { t: 2.68, params: pose }] };
+  for (const source of ['operator', 'cue']) {
+    for (const mode of ['face', 'upper', 'full']) {
+      const { actor, patches } = fixture();
+      actor.configure({ seq: 1, mode }, 0);
+      actor.audio({ ...start, live: true, ...(source === 'cue' ? photo : {}) }, 0);
+      if (source === 'operator') actor.configure({ ...photo, seq: 6 }, 0);
+      for (let t = 20; t <= 1000; t += 20) {
+        actor.audio({ ...start, status: 'playing', timeMs: t }, t);
+        const held = { ParamAngleX: -9, ParamEyeBallX: 0.32,
+          ...(mode === 'face' ? {} : { ParamArmR: -0.3, ParamBodyAngleZ: -2 }) };
+        actor.sample(t, 0.02, held);
+      }
+      const p = actor.pose;
+      assert.deepEqual(patches, [photo.props]);
+      assert.ok(p.ParamAngleX < -8.9 && p.ParamEyeBallX > 0.31);
+      assert.equal(p.ParamAngleZ, 0); // Missing head data cannot expose authored head motion.
+      assert.ok(p.ParamEyeLOpen > 0.95 && p.ParamMouthOpenY > 0.4);
+      assert.equal(p.ParamLegL, 0);
+      assert.equal(p.ParamHatLift, 0);
+      if (mode === 'face') {
+        assert.ok(p.ParamArmL > 0.79 && p.ParamArmR > 0.33 && p.ParamBodyAngleZ > 2.95);
+      } else {
+        assert.equal(p.ParamArmL, 0);
+        assert.ok(p.ParamArmR < -0.29 && p.ParamBodyAngleZ < -1.95);
+      }
+    }
+  }
+});
+
+test('face-only fallback gestures leave missing landmarks alone, reading suppresses both movement sources', () => {
+  for (const nameReading of [false, true]) {
+    const { actor } = fixture();
+    actor.configure({ mode: 'face', seq: 1 }, 0);
+    actor.audio({ ...start, motionPreset: 'introduce', nameReading, durationMs: 1000 }, 0);
+    actor.configure({ seq: 6, motionPreset: 'greet_wave', durationMs: 1000 }, 0);
+    for (let t = 20; t <= 440; t += 20) {
+      actor.audio({ ...start, status: 'playing', timeMs: t }, t);
+      actor.sample(t, 0.02);
+    }
+    const p = actor.pose;
+    assert.equal(p.ParamAngleZ, 0);
+    assert.equal(p.ParamAngleX, 0);
+    assert.equal(p.ParamEyeBallX, 0);
+    assert.ok(p.ParamMouthOpenY > 0.4);
+    if (nameReading) assert.ok(p.ParamArmL < 0.1 && Math.abs(p.ParamBodyAngleX) < 0.1);
+    else assert.ok(p.ParamArmL > 0.5 && p.ParamBodyAngleX < -3.5);
+  }
+});
+
 test('personality changes the same gesture while emotion, speech and the reading clock stay independent', () => {
   const poses = ['formal', 'playful'].map(personality => {
     const { actor } = fixture();
