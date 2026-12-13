@@ -31,6 +31,7 @@ export interface StageAudioFrame extends Acting {
   text?: string;
   segments?: StageSegment[];
   nameReading?: boolean;
+  rejoin?: boolean;
   silent?: boolean;
   live?: boolean;
 }
@@ -218,9 +219,15 @@ export class StagePerformance {
       if (seq <= this.cueSeq) return;
       this.finish('interrupted');
       this.cueSeq = seq;
-      this.gesture = null;
-      this.applyActing(message, now);
-      const motion = visualMotion(message, now, this.pose);
+      // An uninterrupted output can outlive the renderer. Recover the
+      // mouth clock only, leaving newer gesture, face and costume choices
+      // in control. A silent action cannot be rejoined.
+      const rejoin = message.rejoin === true && !message.silent;
+      if (!rejoin) {
+        this.gesture = null;
+        this.applyActing(message, now);
+      }
+      const motion = visualMotion(rejoin ? {} : message, now, this.pose);
       const duration = safe(message.durationMs) || (message.silent ? motion.duration : 0);
       this.cue = {
         seq, cueId, lastFrame: now, start: now, time: safe(message.timeMs), level: safe(message.level),

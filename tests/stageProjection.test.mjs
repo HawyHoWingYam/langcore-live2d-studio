@@ -8,6 +8,31 @@ import { FullBodyMocapTracker } from '../src/engine/fullBodyMocap.ts';
 import { createDefaultTrackingConfig } from '../src/types/live2d.ts';
 import { resolvePartVisibilityWithRules } from '../src/engine/gestureStateMachine.ts';
 
+test('explicit graph preload never opens a source, submits a frame or changes the camera mode', async () => {
+  const calls = [];
+  const source = new StageCamera({}, () => assert.fail('no live state expected'), true);
+  source.tracker.start = () => assert.fail('unexpected camera access');
+  source.inference = {
+    prepare: async cpu => { calls.push(cpu); },
+    stop: () => calls.push('stop'),
+    dispose: () => calls.push('dispose'),
+    process: () => assert.fail('unexpected frame'),
+  };
+  assert.equal(await source.preload(), 'ready');
+  assert.deepEqual(calls, [true]);
+  assert.equal(source.mode, 'auto');
+  assert.equal(source.data, null);
+  const waiting = source.preload();
+  source.stop();
+  assert.equal(await waiting, 'cancelled');
+  source.inference.prepare = async () => { throw Error('no models'); };
+  assert.equal(await source.preload(), 'unavailable');
+  assert.equal(calls.at(-1), 'dispose');
+  source.inference = null;
+  assert.equal(await source.preload(), 'unavailable');
+  source.dispose();
+});
+
 const fixture = () => {
   const reports = [], patches = [];
   return {
@@ -17,6 +42,32 @@ const fixture = () => {
 };
 const modes = ['auto', 'live', 'manual', 'face', 'upper', 'full'];
 const start = { seq: 5, cueId: 'a', status: 'started', level: 0.64, timeMs: 0 };
+
+test('mouth rejoin preserves a newer gesture and face and ignores stale motion, costume and wink', () => {
+  const { actor, patches, reports } = fixture();
+  actor.audio({ ...start, durationMs: 4000, expression: 'amused', props: { fan: true } }, 0);
+  actor.tick(1510);
+  assert.equal(reports.at(-1)?.at(-1), 'audio-frame-timeout');
+  actor.configure({ seq: 6, expression: 'happy', props: { mic: true }, motionPreset: 'greet_wave' }, 1540);
+  const gesture = actor.gesture;
+  const faceAt = actor.expressionAt;
+  actor.audio({ ...start, seq: 7, durationMs: 4000, timeMs: 1750, expression: 'amused', props: { fan: true },
+    text: '大家好', motionPreset: 'award_announce', keyframes:[{t:2,params:{ParamAngleX:-25}}], rejoin: true }, 1750);
+  assert.equal(actor.gesture, gesture);
+  assert.ok(gesture);
+  assert.equal(actor.expressionAt, faceAt);
+  assert.equal(actor.expression, 'happy');
+  assert.deepEqual(patches, [{ fan: true },{ mic: true }]);
+  assert.equal(actor.cue.motion.id, '');
+  assert.equal(actor.cue.motion.sample, undefined);
+  assert.equal(actor.cue.reading, false);
+  assert.equal(actor.cue.time, 1750);
+  assert.ok(actor.cue.mouth.length);
+  actor.audio({ ...start, seq: 7, status:'playing', timeMs:1930 }, 1930);
+  assert.equal(actor.cue.time, 1930);
+  actor.audio({ ...start, seq: 7, status:'ended' }, 2100);
+  assert.equal(actor.cue, null);
+});
 
 test('the three no-camera modes never request hardware, all 30 directional changes preserve acting settings', async () => {
   let opens = 0;

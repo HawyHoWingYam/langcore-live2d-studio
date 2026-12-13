@@ -188,6 +188,31 @@ export class StageCamera {
     }
   }
 
+  /** Load the detector graphs on an explicit rehearsal request, with no
+   * stream, camera action, inference frame or automatic retry. */
+  async preload(): Promise<'ready' | 'cancelled' | 'unavailable'> {
+    const runner = this.inference;
+    if (!runner) return 'unavailable';
+    if (this.pending || this.tracker.isRunning()) return 'cancelled';
+    const epoch = this.epoch;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        runner.prepare(this.cpuOnly),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Tracker preload timeout')), 18000);
+        }),
+      ]);
+      return epoch === this.epoch ? 'ready' : 'cancelled';
+    } catch {
+      if (epoch !== this.epoch || this.pending || this.tracker.isRunning()) return 'cancelled';
+      runner.dispose();
+      return 'unavailable';
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   stop(retain = false) {
     this.epoch++;
     this.removeEnded?.();

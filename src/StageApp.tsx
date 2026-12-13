@@ -8,11 +8,15 @@ import { StageCamera } from './engine/stageCamera';
 import { StagePerformance, usesCamera } from './engine/stagePerformance';
 
 function localParentOrigin() {
-  if (window.parent === window || !document.referrer) return null;
+  if (window.parent === window) return null;
   try {
-    const referrer = new URL(document.referrer);
-    if (['127.0.0.1', 'localhost', '[::1]'].includes(referrer.hostname) &&
-        ['http:', 'https:'].includes(referrer.protocol)) return referrer.origin;
+    // A reload initiated by the child can set document.referrer to
+    // Studio's own URL. Prefer the browser's direct ancestor when exposed.
+    const host = window.location.ancestorOrigins?.[0] || document.referrer;
+    if (!host) return null;
+    const parent = new URL(host);
+    if (['127.0.0.1', 'localhost', '[::1]'].includes(parent.hostname) &&
+        ['http:', 'https:'].includes(parent.protocol)) return parent.origin;
   } catch { /* Unidentified parents may display a silent preview only. */ }
   return null;
 }
@@ -29,6 +33,9 @@ export default function StageApp() {
     const video = videoRef.current!;
     const params = new URLSearchParams(window.location.search);
     const origin = localParentOrigin();
+    // WindowProxy survives a child-only reload. Bind messages to this
+    // mount so its predecessor cannot act on the next stage.
+    const stageInstance = crypto.randomUUID?.() ?? String(performance.timeOrigin + performance.now());
     const role = origin && params.get('role') === 'stage_primary' ? 'stage_primary' : 'preview';
     const characterId = params.get('character') ?? params.get('char') ?? '';
     const pack = findCharacterPack(characterId);
@@ -54,7 +61,7 @@ export default function StageApp() {
 
     function send(type: string, data: Record<string, unknown> = {}) {
       if (!disposed && origin) window.parent.postMessage({
-        type, role, protocol: 2, characterId, externalAudio: true, ...data,
+        type, role, protocol: 2, characterId, externalAudio: true, ...data, stageInstance,
       }, origin);
     }
 
@@ -245,9 +252,20 @@ export default function StageApp() {
       if (!origin || event.source !== window.parent || event.origin !== origin || disposed) return;
       const data = event.data;
       if (!data || typeof data !== 'object') return;
+      if (data.stageInstance && data.stageInstance !== stageInstance) return;
       switch (data.type) {
         case 'AVATAR_STAGE_PING': announceReady(); break;
         case 'AVATAR_STAGE_DEVICES': void cameraDevices(); break;
+        case 'AVATAR_STAGE_PRELOAD':
+          if (authorized && ready && role === 'stage_primary' && !usesCamera(acting.mode) &&
+              Number.isSafeInteger(data.request) && data.request > 0) {
+            void camera.preload().then(result => {
+              if (authorized && ready && !disposed) send('AVATAR_STAGE_STATUS', {
+                status: 'tracker-preload', request: data.request, result,
+              });
+            });
+          }
+          break;
         case 'AVATAR_STAGE_RETRY': if (!ready) void load(); break;
         case 'AVATAR_RENDER_PAUSE':
           paused = Boolean(data.paused);
@@ -283,8 +301,15 @@ export default function StageApp() {
       // A paused rain/video overlay must not look like a disconnected camera.
       if (paused) camera.sample();
     }, 100);
+    function leaving() {
+      if (authorized) send('AVATAR_STAGE_NOT_READY', { status: 'unloading' });
+    }
+    window.addEventListener('pagehide', leaving);
+    send('AVATAR_STAGE_MOUNT');
     void load();
     return () => {
+      leaving();
+      window.removeEventListener('pagehide', leaving);
       disposed = true;
       generation++;
       aborter?.abort();
