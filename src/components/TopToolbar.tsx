@@ -228,10 +228,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
     return (
       <header
         data-tour="header"
-        className="fixed top-3 left-3 right-3 z-30 h-13 px-3 rounded-[18px] hig-material flex items-center justify-between gap-2"
+        className="fixed top-3 left-3 right-3 z-30 h-13 px-2.5 min-[1720px]:px-3 rounded-[18px] hig-material flex items-center justify-between gap-2"
       >
         {/* Left: Brand Link + Character Switcher Capsule */}
-        <div className="flex items-center gap-2 shrink-0 pl-1">
+        <div className="flex items-center gap-1.5 min-[1720px]:gap-2 shrink-0 pl-0.5 min-[1720px]:pl-1">
           <BrandLinkWithGuide />
           <CharacterSwitcher
             activeCharacterId={activeCharacterId}
@@ -241,11 +241,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
         </div>
 
         {/* Right: Stage Actions + Utilities */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 min-[1720px]:gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => onChangeRenderOptions({ showMeshWireframe: !showMeshWireframe })}
-            className="md3-interactive flex items-center gap-1.5 h-8.5 px-2.5 rounded-full text-[12px] font-medium cursor-pointer"
+            className="md3-interactive flex items-center justify-center gap-1.5 h-8.5 px-2 min-[1720px]:px-2.5 rounded-full text-[12px] font-medium cursor-pointer shrink-0"
             style={{
               background: showMeshWireframe
                 ? 'var(--md-sys-color-secondary-container)'
@@ -255,10 +255,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
                 : 'var(--md-sys-color-on-surface-variant)',
               border: '1px solid var(--md-sys-color-outline-variant)',
             }}
+            aria-label={t.wireframe}
             title={`${t.wireframe} (W)`}
           >
             <Grid3X3 className="w-3.5 h-3.5" />
-            <span className="hidden min-[1440px]:inline">{t.wireframe}</span>
+            <span className="hidden min-[1720px]:inline">{t.wireframe}</span>
           </button>
 
           <OptionMenu
@@ -275,7 +276,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
               data-stage-cast-toggle=""
               onClick={onToggleCast}
               aria-pressed={castOpen}
-              className="md3-interactive flex items-center gap-1.5 h-8.5 px-2.5 rounded-full text-[12px] font-medium cursor-pointer"
+              aria-label={stageCopy.castTitle}
+              className="md3-interactive flex items-center justify-center gap-1.5 h-8.5 px-2 min-[1720px]:px-2.5 rounded-full text-[12px] font-medium cursor-pointer shrink-0"
               style={{
                 background: castOpen || castCount > 1
                   ? 'var(--md-sys-color-primary-container)'
@@ -288,7 +290,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
               title={stageCopy.castTitle}
             >
               <Users className="w-3.5 h-3.5" />
-              <span className="hidden min-[1440px]:inline">{stageCopy.castButton}</span>
+              <span className="hidden min-[1720px]:inline">{stageCopy.castButton}</span>
               {castCount > 1 && <span className="tabular-nums">{castCount}</span>}
             </button>
           )}
@@ -299,7 +301,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
               data-accessory-library-toggle=""
               onClick={onToggleAccessories}
               aria-pressed={accessoryOpen}
-              className="md3-interactive flex items-center gap-1.5 h-8.5 px-2.5 rounded-full text-[12px] font-medium cursor-pointer"
+              aria-label={ACCESSORY_COPY[locale].title}
+              className="md3-interactive flex items-center justify-center gap-1.5 h-8.5 px-2 min-[1720px]:px-2.5 rounded-full text-[12px] font-medium cursor-pointer shrink-0"
               style={{
                 background: accessoryOpen || accessoryCount > 0
                   ? 'var(--md-sys-color-primary-container)'
@@ -312,7 +315,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
               title={ACCESSORY_COPY[locale].title}
             >
               <Ribbon className="w-3.5 h-3.5" />
-              <span className="hidden min-[1440px]:inline">{ACCESSORY_COPY[locale].button}</span>
+              <span className="hidden min-[1720px]:inline">{ACCESSORY_COPY[locale].button}</span>
               {accessoryCount > 0 && <span className="tabular-nums">{accessoryCount}</span>}
             </button>
           )}
@@ -328,7 +331,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
           <button
             type="button"
             onClick={onCopyShareUrl}
-            className="md3-interactive flex items-center gap-1.5 h-8.5 px-3 rounded-full text-[12px] font-medium cursor-pointer"
+            className="md3-interactive flex items-center justify-center gap-1.5 h-8.5 px-2 min-[1720px]:px-3 rounded-full text-[12px] font-medium cursor-pointer shrink-0"
             style={{
               background: 'var(--md-sys-color-surface-container)',
               color: 'var(--md-sys-color-on-surface-variant)',
@@ -338,7 +341,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
             aria-label={t.shareLink}
           >
             <Link2 className="w-3.5 h-3.5" />
-            <span className="hidden min-[1440px]:inline">{t.shareLink}</span>
+            <span className="hidden min-[1720px]:inline">{t.shareLink}</span>
           </button>
 
           {onToggleHoloCard && (
@@ -346,7 +349,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
               type="button"
               onClick={onToggleHoloCard}
               aria-pressed={holoCardOpen}
-              className="md3-interactive flex items-center gap-1.5 h-8.5 px-3 rounded-full text-[12px] font-medium cursor-pointer whitespace-nowrap"
+              aria-label={t.holoCardMode}
+              className="md3-interactive flex items-center justify-center gap-1.5 h-8.5 px-2 min-[1720px]:px-3 rounded-full text-[12px] font-medium cursor-pointer whitespace-nowrap shrink-0"
               style={{
                 background: holoCardOpen
                   ? 'var(--md-sys-color-primary)'
@@ -362,14 +366,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
               title={t.holoCardModeTooltip}
             >
               <Gem className="w-3.5 h-3.5" />
-              <span className="hidden min-[1440px]:inline">{t.holoCardMode}</span>
+              <span className="hidden min-[1720px]:inline">{t.holoCardMode}</span>
             </button>
           )}
 
           <button
             type="button"
             onClick={onSnapshot}
-            className="md3-interactive flex items-center gap-1.5 h-8.5 px-3 rounded-full text-[12px] font-medium cursor-pointer"
+            aria-label={t.snapshot}
+            className="md3-interactive flex items-center justify-center gap-1.5 h-8.5 px-2 min-[1720px]:px-3 rounded-full text-[12px] font-medium cursor-pointer shrink-0"
             style={{
               background: 'var(--md-sys-color-primary-container)',
               color: 'var(--md-sys-color-on-primary-container)',
@@ -377,7 +382,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
             title={t.snapshot}
           >
             <Camera className="w-3.5 h-3.5" />
-            <span className="hidden min-[1440px]:inline">{t.snapshot}</span>
+            <span className="hidden min-[1720px]:inline">{t.snapshot}</span>
           </button>
 
           {petBridgeAvailable && onTogglePet ? (
@@ -385,7 +390,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
               type="button"
               disabled={petBusy}
               onClick={onTogglePet}
-              className="md3-interactive flex items-center gap-1.5 h-8.5 px-3 rounded-full text-[12px] font-medium cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              aria-label={petOpen ? t.petRunning : t.petMode}
+              className="md3-interactive flex items-center justify-center gap-1.5 h-8.5 px-2 min-[1720px]:px-3 rounded-full text-[12px] font-medium cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
               style={{
                 background: petOpen
                   ? 'var(--md-sys-color-primary)'
@@ -398,7 +404,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
               title={petOpen ? t.petRecall : t.petMode}
             >
               <PictureInPicture2 className="w-3.5 h-3.5" />
-              <span className="hidden min-[1440px]:inline">{petOpen ? t.petRunning : t.petMode}</span>
+              <span className="hidden min-[1720px]:inline">{petOpen ? t.petRunning : t.petMode}</span>
               {petOpen && (
                 <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: '#6EF24C' }} />
               )}
@@ -410,7 +416,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
                 type="button"
                 disabled={miniStageBusy}
                 onClick={onToggleMiniStage}
-                className="md3-interactive flex items-center gap-1.5 h-8.5 px-3 rounded-full text-[12px] font-medium cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                aria-label={miniStageOpen ? t.miniStageRunning : t.miniStageMode}
+                className="md3-interactive flex items-center justify-center gap-1.5 h-8.5 px-2 min-[1720px]:px-3 rounded-full text-[12px] font-medium cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
                 style={{
                   background: miniStageOpen
                     ? 'var(--md-sys-color-primary)'
@@ -423,7 +430,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = React.memo(
                 title={miniStageOpen ? t.miniStageRecall : t.miniStageTooltip}
               >
                 <PictureInPicture2 className="w-3.5 h-3.5" />
-                <span className="hidden min-[1440px]:inline">
+                <span className="hidden min-[1720px]:inline">
                   {miniStageOpen ? t.miniStageRunning : t.miniStageMode}
                 </span>
                 {miniStageOpen && (

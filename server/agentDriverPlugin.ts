@@ -46,7 +46,8 @@ export function agentDriverPlugin(): Plugin {
         }
         const parsed = new URL(req.url || '/ws/agent-driver', 'http://localhost');
         const roleParam = parsed.searchParams.get('role');
-        const role = roleParam === 'pet' ? 'pet' : 'studio';
+        const role = roleParam === 'pet' || roleParam === 'stage_primary' || roleParam === 'preview'
+          ? roleParam : 'studio';
         wss.handleUpgrade(req, socket, head, (ws) => {
           core.handleWsConnection(ws, role);
         });

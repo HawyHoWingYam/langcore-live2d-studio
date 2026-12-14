@@ -27,6 +27,12 @@ export type ParamId =
   | 'ParamBodyAngleX'
   | 'ParamBodyAngleY'
   | 'ParamBodyAngleZ'
+  | 'ParamBodyY'
+  | 'ParamLegL'
+  | 'ParamLegR'
+  | 'ParamHatLift'
+  | 'ParamHatTilt'
+  | 'ParamHatOffsetX'
   | 'ParamArmL'
   | 'ParamArmR'
   | 'ParamBreath'
@@ -94,6 +100,7 @@ export interface Live2DPartMeta {
   visible: boolean;
   opacity: number;
   clipBy?: string;
+  poseTag?: string;
 }
 
 export interface ExpressionPreset {
@@ -103,6 +110,8 @@ export interface ExpressionPreset {
   accent: string;
   description: string;
   params: Partial<ParamValues>;
+  /** Optional part visibility overrides applied only for part IDs present in the active rig. */
+  partOverrides?: Record<string, boolean>;
 }
 
 export interface VowelPreset {
@@ -160,6 +169,8 @@ export interface SharedStudioControl {
   trackingConfig?: Partial<FaceTrackingConfig>;
 }
 
+export type MocapPoseMode = 'full' | 'upper';
+
 export interface FaceTrackingConfig {
   mode: TrackingMode;
   mirror: boolean;
@@ -170,6 +181,16 @@ export interface FaceTrackingConfig {
   mouthSensitivity: number;
   showLandmarks: boolean;
   audioLipSync: boolean;
+  /** Full-body 720p HD Pose tracking vs upper-body groove mode with synthesized footwork. */
+  poseMode: MocapPoseMode;
+  /** Enable local MediaPipe GestureRecognizer / dual-hand 21-pt landmark tracking. */
+  enableHandTracking: boolean;
+  /** Enable local MediaPipe PoseLandmarker upper/full-body posture tracking. */
+  enablePoseTracking: boolean;
+  /** Mode 1 (true): auto-swap arms/expressions/props after 0.3s gesture hold; Mode 3 (false): manual swaps only. */
+  autoGestureSwap: boolean;
+  /** When true, locks the primary microphone arm against gesture/dance auto-stowing. */
+  micLocked: boolean;
 }
 
 export const DEFAULT_FACE_TRACKING_CONFIG: Readonly<FaceTrackingConfig> = Object.freeze({
@@ -182,6 +203,11 @@ export const DEFAULT_FACE_TRACKING_CONFIG: Readonly<FaceTrackingConfig> = Object
   mouthSensitivity: 1.15,
   showLandmarks: true,
   audioLipSync: false,
+  poseMode: 'full',
+  enableHandTracking: true,
+  enablePoseTracking: true,
+  autoGestureSwap: true,
+  micLocked: false,
 });
 
 const VALID_TRACKING_MODES: ReadonlySet<string> = new Set<TrackingMode>([
@@ -223,6 +249,11 @@ export function mergeTrackingConfig(
   }
   if (typeof patch.showLandmarks === 'boolean') next.showLandmarks = patch.showLandmarks;
   if (typeof patch.audioLipSync === 'boolean') next.audioLipSync = patch.audioLipSync;
+  if (patch.poseMode === 'full' || patch.poseMode === 'upper') next.poseMode = patch.poseMode;
+  if (typeof patch.enableHandTracking === 'boolean') next.enableHandTracking = patch.enableHandTracking;
+  if (typeof patch.enablePoseTracking === 'boolean') next.enablePoseTracking = patch.enablePoseTracking;
+  if (typeof patch.autoGestureSwap === 'boolean') next.autoGestureSwap = patch.autoGestureSwap;
+  if (typeof patch.micLocked === 'boolean') next.micLocked = patch.micLocked;
   return next;
 }
 
@@ -243,6 +274,13 @@ export interface TrackingTelemetry {
   jawOpen: number;
   eyeBlinkL: number;
   eyeBlinkR: number;
+  handDetected?: boolean;
+  poseDetected?: boolean;
+  handConfidence?: number;
+  poseConfidence?: number;
+  activeGesture?: string | null;
+  activeGestureLabel?: string | null;
+  degradedLevel?: 'none' | 'pose_off' | 'hand_throttled' | 'face_only';
   error?: string;
 }
 
@@ -322,6 +360,12 @@ export const PARAM_DEFINITIONS: ParamDefinition[] = [
   { id: 'ParamBodyAngleX', label: 'Body X', labelZh: '身体左右转', group: 'body', min: -15, max: 15, defaultValue: 0, step: 0.5, unit: '°' },
   { id: 'ParamBodyAngleY', label: 'Body Y', labelZh: '身体前后仰', group: 'body', min: -10, max: 10, defaultValue: 0, step: 0.5, unit: '°' },
   { id: 'ParamBodyAngleZ', label: 'Body Z', labelZh: '身体倾斜', group: 'body', min: -12, max: 12, defaultValue: 0, step: 0.5, unit: '°' },
+  { id: 'ParamBodyY', label: 'Body Bounce Y', labelZh: '身体弹跳', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
+  { id: 'ParamLegL', label: 'Left Step', labelZh: '左脚踏步', group: 'body', min: 0, max: 1, defaultValue: 0, step: 0.02 },
+  { id: 'ParamLegR', label: 'Right Step', labelZh: '右脚踏步', group: 'body', min: 0, max: 1, defaultValue: 0, step: 0.02 },
+  { id: 'ParamHatLift', label: 'Hat Lift', labelZh: '礼帽浮起', group: 'body', min: 0, max: 1, defaultValue: 0, step: 0.02 },
+  { id: 'ParamHatTilt', label: 'Hat Tilt', labelZh: '礼帽掀角', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
+  { id: 'ParamHatOffsetX', label: 'Hat Shift X', labelZh: '礼帽侧移', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
   { id: 'ParamArmL', label: 'Left Arm', labelZh: '左臂摆动', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
   { id: 'ParamArmR', label: 'Right Arm', labelZh: '右臂摆动', group: 'body', min: -1, max: 1, defaultValue: 0, step: 0.02 },
   { id: 'ParamBreath', label: 'Breath', labelZh: '呼吸', group: 'body', min: 0, max: 1, defaultValue: 0.5, step: 0.01 },
@@ -388,6 +432,9 @@ export const EXPRESSION_PRESETS: ExpressionPreset[] = [
       ParamMouthX: 0,
       ParamCheekPuff: 0,
       ParamCheek: 0.22,
+      ParamHatLift: 0,
+      ParamHatTilt: 0,
+      ParamHatOffsetX: 0,
       ParamCatEarGlow: 0.9,
     },
   },
@@ -587,4 +634,209 @@ export const EXPRESSION_PRESETS: ExpressionPreset[] = [
       ParamCatEarGlow: 1.2,
     },
   },
+  {
+    id: 'shocked',
+    name: 'Shocked',
+    nameZh: '大白眼惊吓',
+    accent: '#F59E0B',
+    description: '补抽惊吓大白眼 + 圆唇 O 型 + 礼帽弹飞',
+    params: {
+      ParamEyeLOpen: 1.2,
+      ParamEyeROpen: 1.2,
+      ParamEyeLSmile: 0,
+      ParamEyeRSmile: 0,
+      ParamEyeStarry: 0,
+      ParamBrowLY: 0.92,
+      ParamBrowRY: 0.92,
+      ParamBrowLAngle: 0.45,
+      ParamBrowRAngle: 0.45,
+      ParamBrowLForm: 0.6,
+      ParamBrowRForm: 0.6,
+      ParamMouthOpenY: 0.85,
+      ParamMouthForm: -0.3,
+      ParamMouthFunnel: 0.95,
+      ParamMouthPucker: 0.45,
+      ParamMouthX: 0,
+      ParamCheekPuff: 0,
+      ParamCheek: 0.35,
+      ParamHatLift: 0.68,
+      ParamHatTilt: 0.42,
+      ParamCatEarGlow: 1.35,
+    },
+    partOverrides: {
+      eye_L_alt_surprised: true,
+      eye_R_alt_surprised: true,
+    },
+  },
+  {
+    id: 'cry',
+    name: 'Crying',
+    nameZh: '哭哭瀑布泪',
+    accent: '#38BDF8',
+    description: '泪汪汪瀑布泪流 + 委屈波浪嘴',
+    params: {
+      ParamEyeLOpen: 0.95,
+      ParamEyeROpen: 0.95,
+      ParamEyeLSmile: 0.1,
+      ParamEyeRSmile: 0.1,
+      ParamEyeStarry: 0,
+      ParamBrowLY: -0.35,
+      ParamBrowRY: -0.35,
+      ParamBrowLAngle: 0.78,
+      ParamBrowRAngle: 0.78,
+      ParamBrowLForm: -0.35,
+      ParamBrowRForm: -0.35,
+      ParamMouthOpenY: 0.55,
+      ParamMouthForm: -0.75,
+      ParamMouthFunnel: 0.2,
+      ParamMouthPucker: 0.1,
+      ParamMouthX: 0,
+      ParamCheekPuff: 0,
+      ParamCheek: 0.65,
+      ParamCatEarGlow: 0.5,
+    },
+    partOverrides: {
+      eye_L_alt_cry: true,
+      eye_R_alt_cry: true,
+      mouth_alt_cry_wavy: true,
+    },
+  },
+  {
+    id: 'heart_eyes',
+    name: 'Heart Eyes',
+    nameZh: '粉红爱心眼',
+    accent: '#EC4899',
+    description: '水润立体爱心眼 + 开心大笑',
+    params: {
+      ParamEyeLOpen: 1.05,
+      ParamEyeROpen: 1.05,
+      ParamEyeLSmile: 0.65,
+      ParamEyeRSmile: 0.65,
+      ParamEyeStarry: 0,
+      ParamBrowLY: 0.55,
+      ParamBrowRY: 0.55,
+      ParamBrowLAngle: 0.25,
+      ParamBrowRAngle: 0.25,
+      ParamBrowLForm: 0.4,
+      ParamBrowRForm: 0.4,
+      ParamMouthOpenY: 0.78,
+      ParamMouthForm: 1.0,
+      ParamMouthFunnel: 0.08,
+      ParamMouthPucker: 0,
+      ParamMouthX: 0,
+      ParamCheekPuff: 0,
+      ParamCheek: 0.98,
+      ParamCatEarGlow: 1.45,
+    },
+    partOverrides: {
+      eye_L_alt_heart: true,
+      eye_R_alt_heart: true,
+    },
+  },
+  {
+    id: 'money_eyes',
+    name: 'Money Eyes',
+    nameZh: '金币钱钱眼',
+    accent: '#EAB308',
+    description: '闪亮立体金币 $ 眼 + 超级期待笑',
+    params: {
+      ParamEyeLOpen: 1.12,
+      ParamEyeROpen: 1.12,
+      ParamEyeLSmile: 0.45,
+      ParamEyeRSmile: 0.45,
+      ParamEyeStarry: 0,
+      ParamBrowLY: 0.62,
+      ParamBrowRY: 0.62,
+      ParamBrowLAngle: -0.1,
+      ParamBrowRAngle: -0.1,
+      ParamBrowLForm: 0.35,
+      ParamBrowRForm: 0.35,
+      ParamMouthOpenY: 0.72,
+      ParamMouthForm: 0.95,
+      ParamMouthFunnel: 0.05,
+      ParamMouthPucker: 0,
+      ParamMouthX: 0,
+      ParamCheekPuff: 0,
+      ParamCheek: 0.78,
+      ParamCatEarGlow: 1.5,
+    },
+    partOverrides: {
+      eye_L_alt_money: true,
+      eye_R_alt_money: true,
+    },
+  },
+  {
+    id: 'feast_happy',
+    name: 'Feast Drool',
+    nameZh: '开饭吃货',
+    accent: '#FB923C',
+    description: '吃货流口水开心大嘴 + 闪亮期待眼',
+    params: {
+      ParamEyeLOpen: 1.02,
+      ParamEyeROpen: 1.02,
+      ParamEyeLSmile: 0.7,
+      ParamEyeRSmile: 0.7,
+      ParamEyeStarry: 0.45,
+      ParamBrowLY: 0.48,
+      ParamBrowRY: 0.48,
+      ParamBrowLAngle: 0.2,
+      ParamBrowRAngle: 0.2,
+      ParamBrowLForm: 0.3,
+      ParamBrowRForm: 0.3,
+      ParamMouthOpenY: 0.7,
+      ParamMouthForm: 0.9,
+      ParamMouthFunnel: 0,
+      ParamMouthPucker: 0,
+      ParamMouthX: 0,
+      ParamCheekPuff: 0.15,
+      ParamCheek: 0.88,
+      ParamCatEarGlow: 1.3,
+    },
+    partOverrides: {
+      mouth_alt_feast_drool: true,
+    },
+  },
+  {
+    id: 'feast_full',
+    name: 'Full & Cozy',
+    nameZh: '吃饱满足',
+    accent: '#34D399',
+    description: '眯眼满足微笑 + 微微鼓腮饱足感',
+    params: {
+      ParamEyeLOpen: 0.0,
+      ParamEyeROpen: 0.0,
+      ParamEyeLSmile: 1.0,
+      ParamEyeRSmile: 1.0,
+      ParamEyeStarry: 0,
+      ParamBrowLY: 0.22,
+      ParamBrowRY: 0.22,
+      ParamBrowLAngle: 0.25,
+      ParamBrowRAngle: 0.25,
+      ParamBrowLForm: 0.35,
+      ParamBrowRForm: 0.35,
+      ParamMouthOpenY: 0,
+      ParamMouthForm: 0.95,
+      ParamMouthFunnel: 0,
+      ParamMouthPucker: 0,
+      ParamMouthX: 0,
+      ParamCheekPuff: 0.48,
+      ParamCheek: 0.92,
+      ParamCatEarGlow: 0.85,
+    },
+  },
 ];
+
+/**
+ * Resolve full target parameters for an expression preset, ensuring detachable-hat
+ * accent overrides (`ParamHatLift`, `ParamHatTilt`, `ParamHatOffsetX`) always reset
+ * back to `0` when switching away from an expression like `shocked` unless explicitly
+ * specified by the newly selected preset.
+ */
+export function resolveExpressionParams(preset: ExpressionPreset): Partial<ParamValues> {
+  return {
+    ParamHatLift: 0,
+    ParamHatTilt: 0,
+    ParamHatOffsetX: 0,
+    ...preset.params,
+  };
+}

@@ -1,5 +1,5 @@
 import type { Live2DPartMeta } from '../types/live2d';
-import type { CharacterId, ParsedRigManifest, RigBustConfig, RigCapabilities } from './types';
+import type { CharacterId, ParsedRigManifest, RigBustConfig, RigCapabilities, RigVariantGroup } from './types';
 import { normalizeManifestPartOpacity } from '../engine/eyeLayerOpacity.ts';
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -121,12 +121,14 @@ export function resolveRigBust(
 
 export function deriveRigCapabilities(
   parts: readonly Live2DPartMeta[],
-  bust: RigBustConfig | null = null
+  bust: RigBustConfig | null = null,
+  necklessMascot = false
 ): RigCapabilities {
   let catEars = false;
   let whaleTail = false;
   let headFins = false;
   let starryEyes = false;
+  let altExpressions = false;
 
   for (const p of parts) {
     const id = p.id;
@@ -134,6 +136,7 @@ export function deriveRigCapabilities(
     if (id.startsWith('whale_tail')) whaleTail = true;
     if (id.startsWith('head_fin')) headFins = true;
     if (id.endsWith('_starry')) starryEyes = true;
+    if (id.includes('_alt_')) altExpressions = true;
   }
 
   return {
@@ -143,6 +146,8 @@ export function deriveRigCapabilities(
     catEars,
     starryEyes,
     bust: bust !== null && bust.amount > 0,
+    necklessMascot,
+    altExpressions,
   };
 }
 
@@ -308,10 +313,32 @@ export function parseRigManifest(
     if (typeof entry.clipBy === 'string' && entry.clipBy.length > 0) {
       meta.clipBy = entry.clipBy;
     }
+    if (typeof entry.poseTag === 'string' && entry.poseTag.length > 0) {
+      meta.poseTag = entry.poseTag;
+    }
     return meta;
   });
 
   parts.sort((a, b) => a.zIndex - b.zIndex);
+
+  const necklessMascot = raw.necklessMascot === true;
+  let variantGroups: Record<string, RigVariantGroup> | undefined;
+  if (isRecord(raw.variantGroups)) {
+    const parsedGroups: Record<string, RigVariantGroup> = {};
+    for (const [gName, gVal] of Object.entries(raw.variantGroups)) {
+      if (!isRecord(gVal) || !Array.isArray(gVal.partIds)) continue;
+      parsedGroups[gName] = {
+        defaultPartId: typeof gVal.defaultPartId === 'string' ? gVal.defaultPartId : '',
+        partIds: gVal.partIds.filter((v): v is string => typeof v === 'string' && v.length > 0),
+        ...(Array.isArray(gVal.exclusiveWith)
+          ? { exclusiveWith: gVal.exclusiveWith.filter((v): v is string => typeof v === 'string' && v.length > 0) }
+          : {}),
+      };
+    }
+    if (Object.keys(parsedGroups).length > 0) {
+      variantGroups = parsedGroups;
+    }
+  }
 
   const bust = resolveRigBust(
     raw.bust,
@@ -350,6 +377,8 @@ export function parseRigManifest(
     mouthCenter,
     parts,
     bust,
-    capabilities: deriveRigCapabilities(parts, bust),
+    necklessMascot,
+    ...(variantGroups ? { variantGroups } : {}),
+    capabilities: deriveRigCapabilities(parts, bust, necklessMascot),
   };
 }

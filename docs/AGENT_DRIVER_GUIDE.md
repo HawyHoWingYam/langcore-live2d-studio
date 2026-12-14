@@ -14,6 +14,37 @@ The bridge is **TTS-agnostic** and **character-pack-agnostic**: bring any TTS pr
 - **Frontend Runtime**: `src/engine/agentDriver.ts` + pure timeline math `src/engine/agentTimeline.ts`
 - **Zero-Dependency MCP Wrapper**: `scripts/agent-mcp-server.mjs` (`npm run mcp:agent`)
 
+### Parent-controlled projection
+
+A local show controller can embed a silent WebGL view at
+`/?mode=pet&stage=1&externalAudio=1&role=stage_primary&character=<pack-id>`.
+Use an iframe with `referrerpolicy="origin"` and `allow="camera"` for webcam shows. Only an identified loopback parent can issue commands. Use `role=preview` for a silent viewer. Opening a URL directly does not acquire playback or camera control.
+
+The parent owns audio, device selection and the show clock. In development, the first admitted projection holds the Agent Driver primary slot. Generic commands cannot reach this iframe. While it holds the slot, direct commands to other clients remain visual only. Production static hosting relies on the parent's single-stage election.
+
+1. Wait for `AVATAR_STAGE_READY` with protocol 2 and the intended role and character. This requires a visible rendered frame. Validate the iframe source and origin on every reply. A ping is `AVATAR_STAGE_PING`. Use `AVATAR_STAGE_RETRY` after a failed load. On `AVATAR_STAGE_NOT_READY`, stop sending audio frames. Restoration reuploads the selected rig and visible parts without replaying a cue.
+2. Send `AVATAR_STAGE_CONFIG` with a new integer `seq` for each change. Choose `mode` from `auto`, `manual`, `live`, `face`, `upper` and `full`. The last three are webcam mappings. `personality`, `emotion`, `expression`, `props` and keyframes are independent of audio. Keyframe timestamps use seconds. Configuring the face cannot open a mouth, start a clip or replace a speaking mouth sprite.
+3. Send `AVATAR_AUDIO_FRAME` with `status: "started"`, a new `seq`, unique `cueId`, `timeMs`, `durationMs` and normalized `level` measured at the final output. Include optional text, language segments, movements and `nameReading` on that first frame. Use the same sequence and ID for `playing` updates and exactly one `ended`, `interrupted` or `error`. Live audio accepts `live: true` and zero duration. Keep updating through silence. Levels expire after 200 ms, and a 1.5 second heartbeat gap terminates the visual cue. For a silent timed gesture set `silent: true` and a duration. Use `AVATAR_STAGE_STOP` with a newer sequence to clear stale cues and props. Include `stopCamera: true` in a panic stop.
+4. Start video only on an operator's instruction by sending a webcam mapping and `startCamera: true`. Use the selected Studio camera ID from `AVATAR_STAGE_STATUS` with status `camera-devices`. Request this list again with `AVATAR_STAGE_DEVICES`. IDs from a different origin may refer to the wrong device. The initial list may be empty until permission is granted, so omit `deviceId` to select the default. Capture always requests video without sound. An explicit `inference=cpu` URL option selects CPU MediaPipe for software-rendered environments.
+5. Inspect `AVATAR_STAGE_STATUS` with status `tracking` or `render`. Detector rates count attempts, while confidence and freshness determine which channels drive the character. Missed video callbacks and expired samples contribute to `dropped`. Stale channels hold their last valid values. A 1.5 second outage of the video or a previously detected face or pose requires manual rearming with `startCamera: true`. A hand may leave and re-enter normally. No warning changes the mapping. Use `calibrate: true` with the operator in view and `stopCamera: true` to release capture.
+6. A hand may leave and re-enter the shot independently. Once it returns, only an arm pose captured at or after its return can drive that side. A new mapping or manual reconnect also checks each detector individually. If a frame has been in flight for at least 1.5 seconds, the stage replaces that worker while keeping the other detectors and the selected stream. Recalibrate after a replacement if you used a custom calibration. A late reply from the retired worker cannot drive the new mapping.
+
+Run `npm test` and `npm run check:packs` for regression coverage. For a browser check, run `python scripts/smoke-projection.py` with Python Playwright and Edge or Playwright Chromium installed. The harness uses isolated local servers, synthetic capture and software WebGL. It checks role conflicts, first-frame retry, WebGL loss and recovery, camera selection, all three mappings and release. It does not measure real camera accuracy, room audio or hardware frame rates.
+
+Use `python scripts/measure-projection.py default` for an isolated performance sample. The script reports the actual WebGL renderer and host cadence in a 1440 × 810 headless viewport. It compares an empty host, a 250 × 280 embed, a 480 × 640 embed with a CSS scale of 0.56, a synthetic speech envelope with a hand gesture, and a paused canvas. To compare renderers sequentially, pass `default d3d11 swiftshader`. Each `studio` sample describes about one second. `p95Ms` measures intervals between frames. `drawP95Ms` measures JavaScript plus draw submission time and excludes asynchronous GPU and compositor work. CSS transforms change the displayed size while the device-pixel drawing buffer can stay larger. These short samples exclude the real host's card graphics, physical camera and audio processing.
+
+### Private mascot rehearsal
+
+From Studio, build a self-contained visual review using the trusted show project's motion presets.
+
+```powershell
+node scripts/build-stage-rehearsal.mjs ../2024_annual_dinner_lottery-master/server/avatarBridge.js
+```
+
+Open `exports/onigiri-mc-rehearsal.html` in Edge or Chrome. A second argument such as `review-02.html` creates a new file in `exports/`. Existing files are protected. Keep these files private because they embed the original runtime textures. The HTML includes no source layers, names, recordings, camera code or network calls.
+
+Choose any of the 15 performances, change personality and expression separately, or select the corner size to check readability. The timeline supports stepping through gestures. The name cue uses a separate nod after the simulated speech ends. Speech uses a synthetic envelope and the meal sequence uses explicit chewing poses. Neither plays sound. The preview uses the same projection physics, eye and prop visibility, articulation limits and WebGL meshes as the embedded stage. Verify real timing and audio separately on the show controller.
+
 ### Security Model (Local-First)
 
 Because Vite dev binds `host: true` by default, the Agent Driver bridge **strictly enforces loopback access** (`127.0.0.1`, `::1`, `localhost` + `Host` + `Origin` validation) and returns `403` for non-local requests.

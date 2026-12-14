@@ -328,7 +328,10 @@ async function main() {
       transcript += sc.outputTranscription.text;
     }
 
-    if (sc?.turnComplete && pcmChunks.length > 0) {
+    if (sc?.turnComplete && !pcmChunks.length) {
+      transcript = '';
+      finishTurn();
+    } else if (sc?.turnComplete) {
       const wav = pcm16ToWav(Buffer.concat(pcmChunks), 24000);
       const spokenText = transcript.trim();
       pcmChunks = [];

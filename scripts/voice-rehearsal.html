@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>飯糰試音室 · 香港粵語</title>
+<style>
+:root{color-scheme:light;--ink:#19382e;--pine:#144a3d;--verm:#b73d26;--line:#ddd7c9;--paper:#faf8f1;--gold:#c5a262}
+*{box-sizing:border-box}
+body{margin:0;background:#eee9dc;color:var(--ink);font:16px/1.55 "Microsoft JhengHei UI","PingFang HK",sans-serif}
+button,a{color:inherit;font:inherit}
+button{padding:9px 12px;border-radius:7px;border:1px solid var(--line);background:#fffef9;cursor:pointer;min-height:44px;font-weight:650}
+button:not(:disabled):hover{border-color:var(--pine);box-shadow:0 2px 5px #19382e16}
+button:focus-visible{outline:3px solid #e38929;outline-offset:3px}
+button:disabled{opacity:.6;cursor:default}
+button[aria-pressed=true]{background:var(--pine);border-color:var(--pine);color:#fff}
+main{margin:0 auto;padding:clamp(12px,3vw,45px) 4%;max-width:1410px}
+header,footer,.track,.transport,.caption,.player,.brand{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{padding-bottom:18px}
+.mark{display:grid;place-content:center;background:var(--verm);width:44px;height:44px;border-radius:10px;font:700 26px/1.3 serif;color:white;transform:rotate(-5deg)}
+h1,h2,p{margin:0}
+h1{font:700 clamp(23px,2.4vw,34px)/1.2 "PMingLiU",serif;letter-spacing:.07em}
+.eyebrow,small,footer{font-size:13px;letter-spacing:.035em}
+.headline{font-size:14px;letter-spacing:.08em;font-weight:600}
+.line{flex:1;background:#cfc7b5;height:1px;margin:0 8px}
+.room{display:grid;grid-template-columns:minmax(306px,45%) 1fr;border-radius:20px;overflow:hidden;background:var(--paper);box-shadow:0 18px 55px #4f3f2112}
+.screen{display:flex;flex-direction:column;background:var(--pine);color:var(--paper)}
+#stage{position:relative;isolation:isolate;flex:auto;min-height:367px;overflow:hidden;background:radial-gradient(ellipse at 50% 38%,#fff7d6 0%,#fbdda2 54%,#e2ac69 95%)}
+#stage:before{content:"";position:absolute;inset:0;background:repeating-radial-gradient(ellipse 51% 55% at 50% 52%,transparent 0 27px,#fff4ca77 28px 29px,transparent 30px 36px);mask-image:radial-gradient(ellipse,#0000 38%,black 80%)}
+#portrait{position:absolute;inset:-4% 0 -3%}
+canvas{position:relative;display:block;width:100%;height:100%}
+#badge{position:absolute;left:6%;top:6%;border:1px solid #ab7229;color:#76501b;background:#ffebba;writing-mode:vertical-rl;padding:10px 5px;letter-spacing:5px;font:700 17px/1.35 serif}
+#message{position:absolute;inset:44% 10% auto;color:var(--pine);text-align:center;background:#fffdf9eb;border-radius:12px;padding:12px}
+.script{padding:19px 7% 22px;min-height:164px}
+.caption{font-size:14px;color:#f7dbaa;margin:0 0 10px}
+#line{font-size:clamp(18px,1.58vw,23px);line-height:1.6;line-break:strict;text-wrap:balance}
+.details{display:flex;flex-direction:column;gap:15px;padding:clamp(17px,2.25vw,34px)}
+nav{display:grid;grid-template-columns:repeat(6,1fr);gap:4px;border-bottom:1px solid var(--line)}
+nav button{border:0;border-radius:0;background:transparent;padding:9px 2px 14px}
+nav button[aria-pressed=true]{color:var(--verm);background:transparent;box-shadow:inset 0 -3px var(--verm)}
+.row{display:flex;align-items:flex-start;gap:15px}
+h2{display:flex;align-items:center;font-size:15px;min-height:44px;font-weight:550;white-space:nowrap}
+.options{flex:1;display:grid;gap:7px}
+.options button{white-space:nowrap;padding:5px 4px}
+#voices{grid-template-columns:repeat(2,1fr)}
+#styles{grid-template-columns:repeat(5,1fr)}
+#moods{grid-template-columns:repeat(4,1fr)}
+.deck{margin-top:auto;padding-top:15px;border-top:1px solid var(--line)}
+.track{font-size:13px;font-variant-numeric:tabular-nums}
+#wave{width:100%;height:55px;margin:8px 0;display:flex;align-items:center;gap:2px}
+#wave i{display:block;flex:1;border-radius:6px;background:#c5cabc}
+#wave .heard{background:var(--verm)}
+.transport{display:grid;grid-template-columns:1fr 1fr auto;gap:7px}
+.transport button{padding:8px;font-size:15px}
+#play{background:var(--verm);color:white;border-color:var(--verm)}
+#stop{border-color:#bdbaaf}
+#status{font-weight:650}
+#copy{background:transparent;border-color:transparent;padding:5px 0;color:var(--pine);font-size:14px;min-height:36px;text-decoration:underline;text-underline-offset:4px}
+#reference{font-size:14px}
+.player{margin-top:8px;flex-wrap:wrap;gap:4px}
+footer{padding:20px 2px;color:#485950;flex-wrap:wrap}
+kbd{font:12px monospace;background:#fff9eb;border:1px solid #c7bfad;border-radius:4px;padding:2px 5px}
+@media(max-width:930px){
+ .room{grid-template-columns:40% 1fr}
+ .details{padding:18px;gap:12px}
+ .row{gap:9px}.options{gap:5px}
+ .headline{font-size:12px}
+ main{padding:16px}
+}
+@media(max-width:755px){
+ .room{grid-template-columns:1fr}
+ #stage{min-height:260px;height:39svh}
+ .script{min-height:118px;padding:15px 6%}
+ .caption{margin-bottom:5px}
+ .headline,.line{display:none}
+ #styles{grid-template-columns:repeat(3,1fr)}
+ .details{padding:14px}
+ .transport{grid-template-columns:1fr 1fr}
+ #stop{grid-column:span 2}
+ #wave{height:40px}
+ .row{gap:8px}.options{gap:5px}
+}
+@media(max-width:425px){main{padding:12px 7px}#moods{grid-template-columns:repeat(3,1fr)}nav{grid-template-columns:repeat(3,1fr)}}
+body[data-kind=whole] nav{grid-template-columns:repeat(3,1fr)}
+body[data-kind=whole][data-extra=true] nav{grid-template-columns:repeat(5,minmax(0,1fr))}
+body[data-kind=whole] .script{min-height:128px}
+body[data-kind=whole] .transport{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+body[data-kind=whole] .transport button{min-width:0}
+body[data-kind=whole] #stop{grid-column:auto}
+body[data-kind=whole] #compare{background:var(--pine);border-color:var(--pine);color:white}
+body[data-kind=whole] .transport small{display:block;margin-top:3px;font-weight:400;opacity:.95;letter-spacing:0}
+body[data-kind=whole] .transport [aria-current=true]{outline:2px solid var(--gold);outline-offset:2px}
+#focus{background:#f3ebd8;padding:14px 18px;border-left:3px solid var(--gold);border-radius:2px 10px 10px 2px}
+#focus b{color:#825023;font-size:14px}
+#prompt{margin-top:5px}
+@media(max-width:755px){
+ body[data-kind=whole] #stage{height:30svh;min-height:215px}
+ body[data-kind=whole] .script{padding:11px 5%;min-height:0}
+ body[data-kind=whole] .caption,body[data-kind=whole] .track{flex-wrap:wrap;gap:4px}
+ body[data-kind=whole] .details{gap:10px;padding:12px}
+ body[data-kind=whole] .deck{padding-top:8px}
+ body[data-kind=whole] #wave{height:30px}
+ #focus{padding:10px 14px;font-size:15px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div class="brand"><div class="mark" aria-hidden="true">糰</div><h1>飯糰試音室</h1></div>
+ <div class="line"></div><span class="headline">2 把聲 × 5 種性格 × 7 種情緒</span>
+ <span class="eyebrow">離線綵排</span>
+</header>
+<div class="room">
+ <section class="screen" aria-label="飯糰演出">
+  <div id="stage">
+   <div id="portrait"><div id="shadow"></div><canvas aria-label="飯糰角色"></canvas></div>
+   <div id="badge"></div>
+   <p id="message">載入角色中…</p>
+  </div>
+  <div class="script">
+   <div class="caption"><strong id="now"></strong><span id="take"></span></div>
+   <p id="line"></p>
+  </div>
+ </section>
+ <section class="details" aria-label="揀選試聽組合">
+  <nav id="titles" aria-label="對白"></nav>
+  <div class="row"><h2 id="voice">聲線</h2><div class="options" role="group" aria-labelledby="voice" id="voices"></div></div>
+  <div class="row"><h2 id="style">性格</h2><div class="options" role="group" aria-labelledby="style" id="styles"></div></div>
+  <div class="row"><h2 id="mood">情緒</h2><div class="options" role="group" aria-labelledby="mood" id="moods"></div></div>
+  <div class="deck">
+   <div class="track"><span role="status" id="status">準備試聽</span><span id="time"></span></div>
+   <div id="wave" aria-hidden="true"></div>
+   <div class="transport"><button id="play">▶ 試聽所選</button><button id="compare">▶ 聽參考</button><button id="stop">停止</button></div>
+   <div class="player"><span id="reference"></span><button id="copy">將所選設為參考</button></div>
+  </div>
+ </section>
+</div>
+<footer><span>試音只用示範對白，唔會改動正式聲庫。轉場時，參考組合同步改讀同一句。</span>
+ <span><kbd>Space</kbd> 所選　<kbd>A</kbd> 參考　<kbd>Esc</kbd> 停止</span></footer>
+</main>
+<template id="whole-ui">
+ <aside id="focus"><b>試聽重點</b><p id="prompt"></p></aside>
+ <div class="transport">
+  <button id="compare">▶ A · 原節奏<small>Edge 分段合成</small></button>
+  <button id="play">▶ B · AI 全句<small>VoxCPM2 全句合成</small></button>
+  <button id="pair">順住聽 A → B</button><button id="stop">停止</button>
+ </div>
+ <footer>
+  <span>兩版用同一句對白、同一角色設定同動作。只作本機試演，唔會改動正式聲庫。</span>
+  <span><kbd>A</kbd> 原節奏　<kbd>B</kbd> AI 全句　<kbd>Esc</kbd> 停止</span>
+ </footer>
+</template>
+<script type="application/json" id="data">/*__PRESENTATION__*/</script>
+<script>/*__PREVIEW_RUNTIME__*/</script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 import type { ParamId } from './live2d.ts';
 
-export type AgentClientRole = 'studio' | 'pet';
+export type AgentClientRole = 'studio' | 'pet' | 'stage_primary' | 'preview';
 
 export type AgentTarget = 'primary' | 'studio' | 'pet' | 'all';
 
@@ -59,6 +59,8 @@ export interface AgentPerformRequest {
   mode?: AgentPerformMode;
   /** Optional character pack ID to switch to before playing. */
   characterId?: string;
+  /** Legacy alias for `characterId`. */
+  character?: string;
   /** Optional expression preset ID to apply for this clip. */
   expression?: string;
   /** Optional declarative prop / part visibility toggles. */
@@ -78,6 +80,8 @@ export interface AgentStateRequest {
   target?: AgentTarget;
   state?: AgentSemanticState;
   characterId?: string;
+  /** Legacy alias for `characterId`. */
+  character?: string;
   expression?: string;
   props?: Record<string, boolean>;
   /** Optional persistent parameter overrides while this semantic state is active. */
