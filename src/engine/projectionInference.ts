@@ -89,6 +89,7 @@ export class ProjectionInference {
   }
 
   get acceptingFrames() { return this.configured; }
+  get freeForFrame() { return this.configured && this.inFlight === null; }
 
   // Called only by a manual rearm or a deliberate mapping change. A
   // healthy detector can still own a frame from the previous revision.
@@ -173,6 +174,7 @@ export class ParallelProjectionInference {
   private paired: ProjectionInference;
   private usePair = false;
   private handAt = -Infinity;
+  private handDrops = 0;
   private body = false;
   private readonly headGuide = new HeadGuide();
   private guideFullBody = false;
@@ -188,8 +190,13 @@ export class ParallelProjectionInference {
     const slot = (detector: ProjectionDetector) => new ProjectionInference(onFailure, (sample, fps, missed) => {
       if (detector === 'face') this.fps = fps;
       // Results from different hand graphs can complete in reverse order.
+      // Carry the discarded permit to the next reportable detector result.
+      // Never pass the older hand state to the projection, even as a miss.
       if (detector === 'hand') {
-        if (this.handAt >= sample.frameAt) return;
+        if (this.handAt >= sample.frameAt) {
+          this.handDrops += missed + 1;
+          return;
+        }
         this.handAt = sample.frameAt;
       }
       // Only the accepted, current-revision pose can guide the face worker.
@@ -197,7 +204,9 @@ export class ParallelProjectionInference {
       if (this.guideFullBody && detector === 'pose') {
         this.headGuide.observe(sample.pose ? headRegion : undefined, sample.frameAt);
       }
-      onSample({ ...measurements, detector }, this.fps, missed);
+      const dropped = missed + this.handDrops;
+      this.handDrops = 0;
+      onSample({ ...measurements, detector }, this.fps, dropped);
     }, detector);
     this.face = slot('face');
     this.hand = slot('hand');
@@ -243,6 +252,7 @@ export class ParallelProjectionInference {
     this.guideFullBody = this.body && config.poseMode === 'full';
     this.turn = this.fps = 0;
     this.handAt = -Infinity;
+    this.handDrops = 0;
     this.lastTime = -1;
   }
 
@@ -261,8 +271,15 @@ export class ParallelProjectionInference {
     } else {
       const t = this.turn++ % 6;
       if (!(t % 2)) this.pose.process(video, 0);
-      if (t === 1) this.hand.process(video, 0);
-      if (t === 4) this.paired.process(video, 0);
+      if (t === 1 || t === 4) {
+        // Keep the same one-in-three cadence. Borrow the idle graph only
+        // on a scheduled hand tick. Never enqueue a frame or send it twice.
+        const preferred = t === 1 ? this.hand : this.paired;
+        const alternate = t === 1 ? this.paired : this.hand;
+        if (preferred.freeForFrame) preferred.process(video, 0);
+        else if (alternate.freeForFrame) alternate.process(video, 0);
+        else if (preferred.acceptingFrames || alternate.acceptingFrames) this.handDrops++;
+      }
     }
   }
 
@@ -273,6 +290,7 @@ export class ParallelProjectionInference {
     this.hand.stop();
     this.paired.stop();
     this.pose.stop();
+    this.handDrops = 0;
     this.body = false;
   }
 

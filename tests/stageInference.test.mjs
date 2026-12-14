@@ -198,6 +198,103 @@ test('start and frame transfer errors release resources and allow explicit retry
   assert.equal(workers.at(-1).terminations, 1);
 });
 
+test('one cold capture through mapping changes during permission and parallel model startup', async t => {
+  const h = harness(t, true);
+  const requests = [];
+  h.media.getUserMedia = constraints => {
+    assert.equal(constraints.audio, false);
+    assert.equal(constraints.video.deviceId.exact, 'A');
+    return new Promise(resolve => requests.push(resolve));
+  };
+  const open = { startCamera: true, deviceId: 'A' };
+  const face = h.camera.configure('face', open);
+  const upper = h.camera.configure('upper', open);
+  assert.equal(requests.length, 1);
+  const stream = fakeStream();
+  h.streams.push(stream);
+  requests[0](stream);
+  await h.flush();
+  assert.equal(h.workers.length, 1);
+  h.workers[0].ready();
+  await h.flush();
+  const full = h.camera.configure('full', { ...open, mirrored: false });
+  const duplicate = h.camera.configure('full', { ...open, mirrored: false });
+  assert.equal(requests.length, 1);
+  assert.equal(stream.track.stops, 0);
+  assert.equal(h.callbacks.size, 0);
+  assert.equal(h.reports.length, 0);
+  h.workers[1].ready();
+  await h.flush();
+  h.workers[2].ready();
+  await Promise.all([face, upper, full, duplicate]);
+  assert.equal(h.workers.length, 3);
+  assert.equal(h.callbacks.size, 1);
+  assert.equal(h.camera.data.mode, 'full');
+  assert.deepEqual(h.reports.map(r => r[0]), ['camera-started']);
+  for (const worker of h.workers) {
+    assert.equal(worker.messages.filter(m => m.type === 'configure').length, 1);
+    const { config: cfg, newSource } = worker.last('configure');
+    assert.equal(newSource, true);
+    assert.equal(cfg.poseMode, 'full');
+    assert.equal(cfg.enableHandTracking, true);
+    assert.equal(cfg.mirror, false);
+  }
+});
+
+test('closing a shared cold request discards late permission even after a same-source restart', async t => {
+  const h = harness(t);
+  const requests = [];
+  h.media.getUserMedia = () => new Promise(resolve => requests.push(resolve));
+  const open = { startCamera: true };
+  const old = h.camera.configure('full', open);
+  const joined = h.camera.configure('face', open);
+  assert.equal(requests.length, 1);
+  await h.camera.configure('manual', { stopCamera: true });
+  const fresh = h.camera.configure('upper', open);
+  assert.equal(requests.length, 2);
+  const a = fakeStream(), b = fakeStream();
+  h.streams.push(a, b);
+  requests[1](b);
+  await h.flush();
+  requests[0](a);
+  await Promise.all([old, joined]);
+  assert.equal(a.track.stops, 1);
+  assert.equal(b.track.stops, 0);
+  assert.equal(h.video.srcObject, b);
+  assert.equal(h.workers.length, 1);
+  h.workers[0].ready();
+  await fresh;
+  assert.equal(h.camera.data.mode, 'upper');
+  assert.deepEqual(h.reports.map(r => r[0]), ['camera-stopped', 'camera-started']);
+});
+
+test('a mapping change cannot extend a cold deadline or admit a late worker result', async t => {
+  const h = harness(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const first = h.camera.configure('face', { startCamera: true });
+  await h.flush();
+  t.mock.timers.tick(19_900);
+  const latest = h.camera.configure('full', { startCamera: true });
+  assert.equal(h.streams.length, 1);
+  t.mock.timers.tick(100);
+  await Promise.all([first, latest]);
+  h.workers[0].ready();
+  assert.equal(h.workers[0].terminations, 1);
+  assert.equal(h.streams[0].track.stops, 1);
+  assert.equal(h.callbacks.size, 0);
+  assert.equal(h.reports.length, 1);
+  assert.equal(h.reports[0][1], 'camera-start-timeout');
+  // Even if the timer task hasn't run yet, a late completion cannot start.
+  const newSource = h.camera.configure('upper', { startCamera: true });
+  await h.flush();
+  h.clock.now += 20_000;
+  h.workers[1].ready();
+  await newSource;
+  assert.equal(h.reports.at(-1)[1], 'camera-start-timeout');
+  assert.equal(h.callbacks.size, 0);
+  assert.equal(h.streams.length, 2);
+});
+
 test('overlapping permissions and a stop during model loading release both cameras and cancel all callbacks', async t => {
   const h = harness(t);
   const requests = [];
@@ -643,6 +740,32 @@ test('without worker support the main thread also clears offsets on source chang
   } finally { camera.dispose(); }
 });
 
+test('main-thread cold startup checks body availability against the final requested mapping only', async t => {
+  const h = harness(t);
+  Object.defineProperty(globalThis, 'VideoFrame', { configurable: true, value: undefined });
+  const reports = [];
+  const camera = new StageCamera(h.video, (...args) => reports.push(args));
+  // A face-only environment where no body models were available.
+  t.mock.method(camera.tracker, 'prepareModels', async (_session, opts) => {
+    if (opts.requireBody) throw Error('No body models');
+  });
+  try {
+    const first = camera.configure('full', { startCamera: true });
+    const last = camera.configure('face', { startCamera: true });
+    await Promise.all([first, last]);
+    assert.equal(h.streams.length, 1);
+    assert.equal(camera.data.mode, 'face');
+    assert.equal(reports.at(-1)[0], 'camera-started');
+    camera.stop();
+    await Promise.all([camera.configure('face', { startCamera: true }),
+                       camera.configure('upper', { startCamera: true })]);
+    assert.equal(h.streams.length, 2);
+    assert.equal(h.streams[1].track.stops, 1);
+    assert.equal(reports.at(-1)[1], 'body-model-unavailable');
+    assert.equal(camera.mode, 'upper');
+  } finally { camera.dispose(); }
+});
+
 test('worker releases stale, failed and successful frames exactly once, including obsolete revisions', async t => {
   const out = [];
   replace(t, 'self', { postMessage: msg => out.push(msg) });
@@ -784,6 +907,107 @@ test('two CPU hand workers expire old results, share no permits and stop in face
   assert.equal(h.streams.length, 1);
 });
 
+async function handPair(t) {
+  const h = harness(t, true, 8);
+  await h.start('upper');
+  const [face, first, pose, second] = h.workers;
+  function ticks(n) {
+    for (let i = 0; i < n; i++) {
+      h.video.tick();
+      face.result(face.last('frame'), sample(5));
+      const frame = pose.last('frame');
+      if (frame && !frame.frame.closes)
+        pose.result(frame, { pose: true, face: false, params: { ParamArmL: 0.42 } });
+    }
+  }
+  const seen = { hands: ['L', 'R'], face: false, params: {} };
+  const empty = { hands: [], face: false, params: {} };
+  const status = () => h.camera.data.status(h.clock.now);
+  const count = w => w.messages.filter(m => m.type === 'frame').length;
+  return { h, ticks, first, second, seen, empty, status, count };
+}
+
+for (const delayed of ['first', 'second']) {
+  test('the idle hand graph covers a busy ' + delayed + ' graph only on its scheduled tick', async t => {
+    const { h, ticks, first, second, seen, empty, status, count } = await handPair(t);
+    const slow = delayed === 'first' ? first : second;
+    const idle = delayed === 'first' ? second : first;
+    ticks(2);
+    if (delayed === 'second') {
+      first.result(first.last('frame'), seen);
+      ticks(3);
+    }
+    const old = slow.last('frame');
+    ticks(3);
+    const previous = idle.last('frame');
+    idle.result(previous, seen);
+    const before = count(idle);
+    ticks(2);
+    assert.equal(count(idle), before);
+    ticks(1);
+    const borrowed = idle.last('frame');
+    assert.equal(count(idle), before + 1);
+    assert.equal(count(slow), 1);
+    assert.equal(borrowed.at - previous.at, 99);
+    assert.equal(borrowed.at, h.clock.now);
+    assert.equal(status().dropped, 0);
+    // Even a timely but older empty reply must not clear the newer hand.
+    slow.result(old, empty);
+    slow.result(old, empty);
+    assert.equal(status().leftHand, true);
+    assert.equal(status().leftHandAgeMs, 99);
+    idle.result(borrowed, seen);
+    assert.equal(status().leftHandAgeMs, 0);
+    assert.equal(status().dropped, 1);
+    ticks(2);
+    assert.equal(count(idle), before + 1);
+    assert.equal(count(slow), 1);
+    assert.equal(status().dropped, 1);
+    assert.equal(h.workers.length, 4);
+  });
+}
+
+test('a newer hand frame still in flight does not suppress a timely earlier observation', async t => {
+  const { ticks, first, second, seen, empty, status } = await handPair(t);
+  ticks(5);
+  first.result(first.last('frame'), seen);
+  assert.equal(status().leftHandAgeMs, 99);
+  assert.equal(status().rightHand, true);
+  second.result(second.last('frame'), empty);
+  assert.equal(status().rightHand, false);
+  assert.equal(status().dropped, 0);
+});
+
+test('two busy hand graphs skip once per slot and count an older late result once without rollback', async t => {
+  const { h, ticks, first, second, seen, empty, status, count } = await handPair(t);
+  ticks(2);
+  first.result(first.last('frame'), seen);
+  ticks(3);
+  const old = second.last('frame');
+  assert.equal(h.camera.sample().ParamArmL, 0.42);
+  ticks(3);
+  const recent = first.last('frame');
+  ticks(6);
+  assert.deepEqual([count(first), count(second)], [2, 1]);
+  assert.equal(h.clock.now - recent.at, 198);
+  assert.equal(h.clock.now - old.at, 297);
+  first.result(recent, seen);
+  assert.equal(status().dropped, 2);
+  second.result(old, empty);
+  second.result(old, empty);
+  ticks(1);
+  assert.equal(status().dropped, 3);
+  assert.equal(status().leftHandAgeMs, 231);
+  assert.equal(status().leftHand, true);
+  assert.equal(status().rightHand, true);
+  assert.equal(h.camera.sample().ParamArmL, 0.42);
+  ticks(1);
+  assert.equal(status().dropped, 3);
+  assert.equal(status().leftHand, false);
+  assert.equal(h.camera.sample().ParamArmL, 0.42);
+  assert.deepEqual([count(first), count(second)], [2, 1]);
+});
+
 test('a manual rearm replaces only a blocked second hand worker', async t => {
   const h = harness(t, true, 12);
   await h.start('upper');
@@ -896,6 +1120,112 @@ test('first observation allows normal 66 ms detector skew, a silent hand gap ope
   assert.equal(data.held.ParamArmL, 0.6);
   pose(660, 680, 0.4);
   assert.equal(data.held.ParamArmL, 0.4);
+});
+
+function shoulderFrame(at, lift, roll = 0, pose = true) {
+  return { frameAt: at, pose, face: true, params: { ParamBodyY: lift, ParamBodyAngleZ: roll } };
+}
+
+test('upper steps follow fresh shoulders once per lift without reporting synthetic ankle observations', () => {
+  const obs = new StageObservations('upper', 0);
+  function lift(at, y) {
+    obs.record(shoulderFrame(at, y), 30, at);
+    return obs.sample(at);
+  }
+  assert.equal(lift(10, 0).ParamLegL, undefined);
+  assert.equal(lift(60, .03).ParamLegL, undefined);
+  const up = lift(110, .62);
+  assert.ok(up.ParamLegL > .25 && up.ParamLegL <= .34);
+  assert.equal(up.ParamLegR, undefined);
+  assert.equal(obs.held.ParamLegL, undefined);
+  const status = obs.status(110);
+  assert.equal(status.leftFoot, false);
+  assert.equal(status.rightFoot, false);
+  assert.equal(status.leftFootAgeMs, null);
+  assert.equal(status.rightFootAgeMs, null);
+  assert.ok(lift(210, .62).ParamLegL < up.ParamLegL);
+  // Holding a shoulder up is not an instruction to march.
+  for (let ms = 310; ms <= 910; ms += 100) {
+    const p = lift(ms, .62);
+    if (ms >= 410) assert.equal(p.ParamLegL, undefined);
+    assert.equal(p.ParamLegR, undefined);
+  }
+  for (let ms = 1010; ms < 1500; ms += 100) lift(ms, 0);
+  const next = lift(1510, .65);
+  assert.equal(next.ParamLegL, undefined);
+  assert.ok(next.ParamLegR > .25);
+});
+
+test('a shoulder lean steps on the matching side, loss and stale frames end the accent without replay', () => {
+  for (const sign of [-1, 1]) {
+    const side = sign > 0 ? 'ParamLegL' : 'ParamLegR';
+    const obs = new StageObservations('upper', 0);
+    const feed = (at, roll, valid = true) => obs.record(shoulderFrame(at, 0, roll * sign, valid), 30, at);
+    feed(10, 0);
+    feed(75, 6);
+    assert.ok(obs.sample(90)[side] > .2);
+    feed(105, 0, false);
+    assert.equal(obs.sample(105)[side], undefined);
+    assert.equal(obs.sample(105).ParamBodyAngleZ, 6 * sign);
+    feed(170, 10);
+    assert.equal(obs.sample(170)[side], undefined);
+    feed(270, 0);
+    feed(370, 0);
+    feed(470, 8);
+    assert.ok(obs.sample(470)[side] > .2);
+    // Even a continuous face feed cannot keep a shoe moving on old pose data.
+    obs.record({ detector: 'face', frameAt: 721, face: true, params: {} }, 30, 721);
+    assert.equal(obs.sample(721)[side], undefined);
+    feed(800, 12);
+    assert.equal(obs.sample(800)[side], undefined);
+    feed(2400, 0);
+    feed(2500, 12);
+    assert.ok(obs.status(2500).rearm.includes('pose'));
+    assert.equal(obs.sample(2500)[side], undefined);
+  }
+});
+
+test('a settling shoulder filter after loss or calibration is not a new step', () => {
+  for (const loss of ['missing', 'calibrated', 'stale']) {
+    const obs = new StageObservations('upper', 0);
+    obs.record(shoulderFrame(1, 0), 30, 1);
+    if (loss === 'missing') obs.record(shoulderFrame(220, 0, 0, false), 30, 220);
+    if (loss === 'calibrated') obs.resetSteps();
+    for (const [at, y] of [[300, .3], [365, .66], [430, .83], [495, .89], [560, .9], [625, .9]]) {
+      obs.record(shoulderFrame(at, y), 30, at);
+      assert.equal(obs.sample(at).ParamLegL, undefined);
+      assert.equal(obs.sample(at).ParamLegR, undefined);
+    }
+  }
+});
+
+test('face-only never steps, upper ignores ankles and full uses measured ankles alone', () => {
+  for (const mode of ['face', 'upper', 'full']) {
+    const obs = new StageObservations(mode, 0);
+    obs.record(shoulderFrame(10, 0), 30, 10);
+    const m = shoulderFrame(55, mode === 'upper' ? 0 : .8);
+    m.params.ParamLegR = .7;
+    obs.record(m, 30, 55);
+    assert.equal(obs.sample(55).ParamLegL, undefined);
+    assert.equal(obs.sample(55).ParamLegR, mode === 'full' ? .7 : undefined);
+    assert.equal(obs.status(55).rightFoot, mode === 'full');
+    assert.equal(obs.status(55).rightFootAgeMs, mode === 'full' ? 0 : null);
+  }
+});
+
+test('an upper-body stream fault keeps measured posture but clears the inferred shoe lift', async t => {
+  const h = harness(t);
+  await h.start('upper');
+  const w = h.workers[0];
+  for (const height of [0, .65]) {
+    h.video.tick(60);
+    w.result(w.last('frame'), shoulderFrame(h.clock.now, height));
+  }
+  assert.ok(h.camera.sample().ParamLegL > .2);
+  h.streams[0].track.dispatchEvent(new Event('ended'));
+  assert.equal(h.camera.sample().ParamLegL, undefined);
+  assert.equal(h.camera.sample().ParamBodyY, .65);
+  assert.equal(h.reports.at(-1)[1], 'camera-ended');
 });
 
 test('one hand and ankle can return on the same frame after a long exit with face and shoulders in view', () => {

@@ -6,6 +6,7 @@ import { usesCamera, type StageMode } from './stagePerformance.ts';
 
 const STALE_MS = 250;
 const REARM_MS = 1500;
+const START_TIMEOUT_MS = 20_000;
 // If a detector never produces even a timely negative result, allow one
 // extra interval for its first inference after the models have loaded.
 const FIRST_RESULT_LIMIT_MS = 2 * REARM_MS;
@@ -24,6 +25,10 @@ export class StageObservations {
   // Allow normal interleaving when a hand is first seen. After a loss,
   // reject arm poses captured before this side returned to the image.
   private armValidFrom = { leftHand: -Infinity, rightHand: -Infinity };
+  private shoulders?: { at: number; lift: number; roll: number };
+  private stepAt = -Infinity;
+  private stepLeft = false;
+  private settleUntil = -Infinity;
   private startedAt: number;
   private mode: StageMode;
   private fps = 0;
@@ -83,6 +88,62 @@ export class StageObservations {
     return this.present.has(key) && (this.age(key, now) ?? Infinity) <= STALE_MS;
   }
 
+  resetSteps() {
+    if (this.shoulders) this.settleUntil = Infinity;
+    this.shoulders = undefined;
+    this.stepAt = -Infinity;
+    this.stepLeft = false;
+  }
+
+  // Upper body has no measured ankles. A brief rise or outward lean can
+  // lift one shoe once. A held pose cannot run a timer-driven walk cycle.
+  private followShoulders(m: FreshMeasurements) {
+    const at = m.frameAt;
+    const { ParamBodyY: lift, ParamBodyAngleZ: roll } = m.params;
+    if (!m.pose || this.blocked.has('pose') || this.blocked.has('frame') ||
+        lift === undefined || roll === undefined || !Number.isFinite(lift) || !Number.isFinite(roll)) {
+      this.resetSteps();
+      return;
+    }
+    const base = this.shoulders;
+    if (!base || at - base.at > STALE_MS) {
+      this.resetSteps();
+      this.shoulders = { at, lift, roll };
+      // On re-entry or recalibration the pose filter can still be settling
+      // from an old shoulder position. Establish a fresh reference first.
+      if (this.settleUntil === Infinity) this.settleUntil = at + STALE_MS;
+      return;
+    }
+    const elapsed = at - base.at;
+    if (elapsed <= 0) return;
+    const rise = lift - base.lift;
+    const lean = roll - base.roll;
+    // Compare filtered shoulder movement to a recent local reference, so
+    // the resting height, frame cadence and static shoulder tilt don't step.
+    const follow = 1 - Math.exp(-elapsed / 135);
+    base.at = at;
+    base.lift += rise * follow;
+    base.roll += lean * follow;
+    const outward = Math.abs(lean) > 3.2 && lean * roll > 0;
+    if (at < this.settleUntil || at - this.stepAt < 380 || (!outward && rise <= 0.23)) return;
+    this.stepAt = at;
+    this.stepLeft = outward ? lean > 0 : !this.stepLeft;
+  }
+
+  sample(now: number): Partial<ParamValues> {
+    if (this.mode !== 'upper') return this.held;
+    if (!this.fresh('pose', now) || this.blocked.has('pose') || this.blocked.has('frame')) {
+      this.resetSteps();
+      return this.held;
+    }
+    const age = Math.max(0, now - this.stepAt);
+    if (age >= 280) return this.held;
+    // This is a visual target only, smoothed by StagePerformance. Keep it
+    // out of the last measured pose, tracking flags and detector timestamps.
+    const lift = 0.34 * Math.cos(Math.PI * 0.5 * age / 280);
+    return { ...this.held, [this.stepLeft ? 'ParamLegL' : 'ParamLegR']: lift };
+  }
+
   record(measurements: FreshMeasurements, fps: number, now: number, missed = 0) {
     const m = measurements;
     this.checkLatch(now);
@@ -115,8 +176,11 @@ export class StageObservations {
     const includesPose = group === 'all' || group === 'pose';
     if (includesPose && m.pose !== undefined) {
       this.observe('pose', m.pose, m.frameAt);
-      this.observe('leftFoot', m.pose && m.params.ParamLegL !== undefined, m.frameAt);
-      this.observe('rightFoot', m.pose && m.params.ParamLegR !== undefined, m.frameAt);
+      if (this.mode === 'upper') this.followShoulders(m);
+      if (this.mode === 'full') {
+        this.observe('leftFoot', m.pose && m.params.ParamLegL !== undefined, m.frameAt);
+        this.observe('rightFoot', m.pose && m.params.ParamLegR !== undefined, m.frameAt);
+      }
     }
     if (this.blocked.has('frame')) return;
     for (const key of Object.keys(m.params) as ParamId[]) {
@@ -126,6 +190,7 @@ export class StageObservations {
       const body = /^Param(Body|Leg|Arm)/.test(key);
       if (body) {
         if (!includesPose || this.mode === 'face' || !m.pose || this.blocked.has('pose')) continue;
+        if (this.mode !== 'full' && key.startsWith('ParamLeg')) continue;
         if (key === 'ParamArmL' && (!this.fresh('leftHand', now) || m.frameAt < this.armValidFrom.leftHand)) continue;
         if (key === 'ParamArmR' && (!this.fresh('rightHand', now) || m.frameAt < this.armValidFrom.rightHand)) continue;
       } else if (!includesFace || !m.face || this.blocked.has('face')) continue;
@@ -183,7 +248,8 @@ export class StageCamera {
   private data: StageObservations | null = null;
   private mode: StageMode = 'auto';
   private epoch = 0;
-  private pending = false;
+  private pending: Promise<void> | null = null;
+  private openUntil = 0;
   private faulted = false;
   private deviceId?: string;
   private report: CameraReport;
@@ -241,8 +307,9 @@ export class StageCamera {
     if (this.startupTimer !== null) clearTimeout(this.startupTimer);
     if (this.reportTimer !== null) clearInterval(this.reportTimer);
     this.startupTimer = this.reportTimer = null;
-    const active = this.pending || this.tracker.isRunning() || this.faulted;
-    this.pending = false;
+    const active = !!this.pending || this.tracker.isRunning() || this.faulted;
+    this.pending = null;
+    this.data?.resetSteps();
     this.inference?.stop();
     this.tracker.stop();
     if (!retain) {
@@ -272,6 +339,7 @@ export class StageCamera {
       if (sameSource && state.face && !state.rearm.length && (mode === 'face' || state.pose) &&
           (mode !== 'full' || (state.leftFoot && state.rightFoot))) {
         try {
+          this.data.resetSteps();
           if (this.inference) this.inference.calibrate();
           else this.tracker.calibrateNeutral();
         } catch { return this.fault('tracking-error'); }
@@ -290,6 +358,12 @@ export class StageCamera {
     // An explicit reconnect without an ID selects the system default, even
     // when the previous stream was pinned to a named camera.
     const requestedDevice = command.startCamera ? command.deviceId : this.deviceId;
+    // Permission and model compilation belong to the source, not to a mapping.
+    // Keep the original timeout, updating only the desired mode and config.
+    if (this.pending && requestedDevice === this.deviceId) {
+      if (performance.now() < this.openUntil) return this.pending;
+      this.fault('camera-start-timeout');
+    }
     const restart = command.startCamera && this.data?.status(performance.now()).rearm.includes('frame');
     if (!restart && !this.pending && this.tracker.isRunning() && requestedDevice === this.deviceId) {
       const epoch = this.epoch;
@@ -306,7 +380,7 @@ export class StageCamera {
           this.data = this.inference.acceptingFrames ? new StageObservations(mode, now, true) : null;
           this.startupTimer = setTimeout(() => {
             if (current()) this.fault('camera-start-timeout');
-          }, 20_000);
+          }, START_TIMEOUT_MS);
           await ready;
           if (!current()) return;
           if (this.startupTimer !== null) clearTimeout(this.startupTimer);
@@ -328,15 +402,27 @@ export class StageCamera {
     if (command.startCamera !== true) return;
     this.deviceId = command.deviceId;
     const epoch = this.epoch;
-    this.pending = true;
+    this.openUntil = performance.now() + START_TIMEOUT_MS;
     this.startupTimer = setTimeout(() => {
       if (epoch === this.epoch) this.fault('camera-start-timeout');
-    }, 20_000);
+    }, START_TIMEOUT_MS);
+    this.pending = this.openSource(epoch);
+    return this.pending;
+  }
+
+  private async openSource(epoch: number) {
+    const current = () => {
+      if (epoch !== this.epoch || !this.tracker.isRunning()) return false;
+      if (performance.now() < this.openUntil) return true;
+      this.fault('camera-start-timeout');
+      return false;
+    };
     try {
-      // One 720p stream for the three profiles. Unselected detectors never run.
+      // All mappings share 720p. Check the latest mapping's required models
+      // below, even if a different mode initiated permission or preparation.
       await this.tracker.start(this.video, 'Camera unavailable', 'full',
-        { requireBody: !faceOnly, deviceId: command.deviceId, cpuOnly: this.cpuOnly, captureOnly: !!this.inference });
-      if (epoch !== this.epoch || !this.tracker.isRunning()) return;
+        { deviceId: this.deviceId, cpuOnly: this.cpuOnly, captureOnly: !!this.inference });
+      if (!current()) return;
       const stream = this.video.srcObject as MediaStream | null;
       const track = stream?.getVideoTracks()[0];
       if (!track || track.readyState === 'ended') return this.fault('camera-ended');
@@ -348,19 +434,19 @@ export class StageCamera {
       if (this.inference) {
         try {
           await this.inference.prepare(this.cpuOnly);
-          if (epoch !== this.epoch || !this.tracker.isRunning()) return;
+          if (!current()) return;
           this.inference.configure(this.cfg);
         } catch {
           if (epoch === this.epoch) this.fault('tracking-error');
           return;
         }
-      } else if (!this.tracker.resetProjectionMode(this.cfg.poseMode, !faceOnly, true)) {
+      } else if (!this.tracker.resetProjectionMode(this.cfg.poseMode, this.mode !== 'face', true)) {
         return this.fault('body-model-unavailable');
       }
       if (this.startupTimer !== null) clearTimeout(this.startupTimer);
       this.startupTimer = null;
-      this.pending = false;
-      this.data = new StageObservations(mode, performance.now());
+      this.pending = null;
+      this.data = new StageObservations(this.mode, performance.now());
       this.report('camera-started');
       if (epoch !== this.epoch) return;
       // Decode once per presented video frame. The display's RAF may run
@@ -402,7 +488,7 @@ export class StageCamera {
 
   sample() {
     if (this.nextVideoFrame === null) this.measure(0);
-    return this.data?.held;
+    return this.data?.sample(performance.now());
   }
 
   dispose() {

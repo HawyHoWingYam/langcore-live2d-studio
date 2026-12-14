@@ -31,6 +31,7 @@ export interface StageAudioFrame extends Acting {
   text?: string;
   segments?: StageSegment[];
   nameReading?: boolean;
+  question?: { untilMs: number; prop?: string };
   rejoin?: boolean;
   silent?: boolean;
   live?: boolean;
@@ -49,6 +50,7 @@ type Cue = {
   duration: number;
   level: number;
   time: number;
+  question?: { untilMs: number; prop?: string; animate: boolean };
   mouth: ReturnType<typeof buildStageMouthMarks>;
   motion: Motion;
 };
@@ -76,6 +78,22 @@ const styles = {
 const restingSmile: Record<string, number> = {
   neutral: 0.25, happy: 0.7, excited: 0.88, tense: -0.28, touched: 0.27, playful: 0.62, surprised: 0.08,
 };
+
+// A quiet, attentive look for the entire name and the nod between names.
+// Keep the operator's selected emotion available for the following applause.
+const announcing: Pose = {
+  ParamEyeLOpen: 1, ParamEyeROpen: 1, ParamEyeStarry: 0,
+  ParamBrowLY: -0.06, ParamBrowRY: -0.06, ParamBrowLAngle: -0.08, ParamBrowRAngle: -0.08,
+  ParamBrowLForm: -0.1, ParamBrowRForm: -0.1, ParamCheek: 0.23,
+};
+
+// Do not celebrate someone's absence. Let the smile return on the breath
+// before the invitation, without changing the selected role or lip sync.
+const asking = {
+  ParamEyeStarry: 0, ParamEyeLSmile: 0.06, ParamEyeRSmile: 0.08, ParamCheek: 0.28,
+  ParamBrowLY: 0.03, ParamBrowRY: 0.19, ParamBrowLAngle: 0.24, ParamBrowRAngle: 0.32,
+};
+const askingKeys = Object.keys(asking) as (keyof typeof asking)[];
 
 const feelings: Record<string, Pose> = {
   neutral: {},
@@ -212,6 +230,11 @@ export class StagePerformance {
       this.mode = message.mode;
       this.gesture = null;
     }
+    const question = this.cue?.question;
+    if (question) {
+      if (message.expression !== undefined || message.emotion) question.animate = false;
+      if (question.prop && message.props && Object.hasOwn(message.props, question.prop)) question.prop = undefined;
+    }
     this.applyActing(message, now);
     if (message.keyframes?.length || message.motionPreset)
       this.gesture = visualMotion(message, now, this.pose);
@@ -235,10 +258,17 @@ export class StagePerformance {
       }
       const motion = visualMotion(rejoin ? {} : message, now, this.pose);
       const duration = safe(message.durationMs) || (message.silent ? motion.duration : 0);
+      const untilMs = safe(message.question?.untilMs);
+      const prop = message.question?.prop;
+      const question = motion.id === 'void_shrug' && !message.nameReading && !message.live && !message.silent &&
+        untilMs >= 1000 && untilMs + 1000 < duration ? {
+          untilMs, animate: true,
+          prop: typeof prop === 'string' && /^prop_[a-z0-9_]+$/.test(prop) && message.props?.[prop] === true ? prop : undefined,
+        } : undefined;
       this.cue = {
         seq, cueId, lastFrame: now, start: now, time: safe(message.timeMs), level: safe(message.level),
         silent: Boolean(message.silent), reading: Boolean(message.nameReading || motion.id === 'award_announce'),
-        live: Boolean(message.live), duration, motion,
+        live: Boolean(message.live), duration, motion, question,
         mouth: buildStageMouthMarks(typeof message.text === 'string' ? message.text : '', duration, message.segments),
       };
       this.report('started', seq, cueId);
@@ -250,6 +280,7 @@ export class StagePerformance {
       const time = safe(message.timeMs);
       if (time < cue.time) return;
       cue.time = time;
+      if (cue.question && time >= cue.question.untilMs - 90) this.releaseQuestionProp(cue);
       cue.lastFrame = now;
       cue.level = safe(message.level);
     } else if (status === 'ended' || status === 'interrupted' || status === 'error') {
@@ -257,8 +288,16 @@ export class StagePerformance {
     }
   }
 
+  private releaseQuestionProp(cue: Cue) {
+    const q = cue.question;
+    if (!q?.prop) return;
+    this.showParts({ [q.prop]: false });
+    q.prop = undefined;
+  }
+
   private finish(status: string, detail?: string) {
     if (!this.cue) return;
+    this.releaseQuestionProp(this.cue);
     const { seq, cueId } = this.cue;
     this.cue = null;
     this.report(status, seq, cueId, detail);
@@ -303,11 +342,12 @@ export class StagePerformance {
     const expressionAge = now - this.expressionAt;
     // A wink is a short action. Leave its smile in place, not a permanently
     // closed eye. An operator's eyes and a name always take precedence.
-    const wink = this.expression === 'amused' && !camera && !reading;
+    const naming = reading || (!cue && this.gesture?.id === 'name_nod');
+    const wink = this.expression === 'amused' && !camera && !naming;
     const closed = wink ? sigmoid(clamp((expressionAge - 65) / 100, 0, 1)) *
       sigmoid(clamp((555 - expressionAge) / 180, 0, 1)) : 0;
-    const face = EXPRESSION_PRESETS.find((e) => e.id === this.expression);
-    const emotion = feelings[this.emotion];
+    const face = EXPRESSION_PRESETS.find((e) => e.id === (naming ? 'focused' : this.expression));
+    const emotion = naming ? announcing : feelings[this.emotion];
     const blinkLock = (camera && held?.ParamEyeLOpen !== undefined) || closed > 0.05;
     const ease = (id: ParamId, v: number, speed: number) => {
       this.pose[id] += (v - this.pose[id]) * (1 - Math.exp(-speed * dt));
@@ -331,14 +371,14 @@ export class StagePerformance {
       out.ParamAngleX = g.x * 20 * attention + sway * 2.6 * cadence;
       out.ParamAngleY = g.y * 13 * attention + Math.sin(t * 0.94) * 1.35 * cadence + energy * 1.8;
       out.ParamAngleZ = -g.x * 4 * attention + (listen ? lively.tilt + 1.3 : lively.tilt * 0.35) + sway * cadence;
-      if (this.emotion === 'tense') out.ParamAngleY -= 2.3 * cadence;
+      if (!naming && this.emotion === 'tense') out.ParamAngleY -= 2.3 * cadence;
       if (closed) out.ParamAngleZ += 5.6 * closed * cadence;
     }
     if (animateBody) {
       const x = camera ? (held?.ParamAngleX ?? 0) / 24 : g.x * (reading ? 0.25 : 1);
       out.ParamBodyAngleX = x * 7.8 + cadence * sway * 0.8;
       out.ParamBodyAngleZ = -x * 3.5 + sway * cadence;
-      out.ParamBodyAngleY = (listen ? 1.5 : this.emotion === 'tense' ? 3 : 0) * cadence;
+      out.ParamBodyAngleY = (listen ? 1.5 : !naming && this.emotion === 'tense' ? 3 : 0) * cadence;
       out.ParamBodyY = energy * lively.bounce;
       out.ParamArmL = 0.05 + energy * 0.22 + sway * cadence * 0.05;
       out.ParamArmR = 0.1 + energy * 0.04;
@@ -347,8 +387,8 @@ export class StagePerformance {
       const id = p.id;
       if (!/^Param(Eye[LR]|EyeStarry|Brow|Cheek)/.test(id)) continue;
       out[id] = emotion[id] ?? face?.params[id] ?? out[id];
-      if (id === 'ParamEyeLOpen' && this.expression === 'amused') out[id] = 1 - closed;
-      if (id === 'ParamCheek') out[id] += lively.warmth;
+      if (id === 'ParamEyeLOpen' && !naming && this.expression === 'amused') out[id] = 1 - closed;
+      if (id === 'ParamCheek' && !naming) out[id] += lively.warmth;
     }
     if (cue && !reading && animateBody) animate(out, cue.motion, ms, lively.amplitude, camera);
     if (this.gesture) {
@@ -356,8 +396,13 @@ export class StagePerformance {
       if (age > this.gesture.duration + 300) this.gesture = null;
       else if (!reading && animateBody) animate(out, this.gesture, age, lively.amplitude, camera);
     }
+    const concern = !camera && !naming && !this.gesture && cue?.question?.animate
+      ? sigmoid(clamp((cue.question.untilMs + 85 - ms) / 245, 0, 1)) : 0;
+    if (concern) {
+      for (const id of askingKeys) out[id] += (asking[id] - out[id]) * concern;
+    }
     if (camera) Object.assign(out, held);
-    if (camera && held) {
+    if (camera && held && !naming) {
       for (const id of ['ParamCheek', 'ParamBrowLY', 'ParamBrowRY', 'ParamEyeLSmile', 'ParamEyeRSmile'] as const) {
         const accent = emotion[id] ?? face?.params[id];
         if (held[id] !== undefined && accent !== undefined) out[id] += (accent - out[id]) * 0.18;
@@ -370,7 +415,8 @@ export class StagePerformance {
     if (level < 0.025) {
       const smile = this.emotion === 'neutral' && face && face.id !== 'default'
         ? face.params.ParamMouthForm : restingSmile[this.emotion];
-      out.ParamMouthForm = (smile ?? 0.25) + lively.warmth;
+      out.ParamMouthForm = naming ? 0.16 : (smile ?? 0.25) + lively.warmth;
+      out.ParamMouthForm += (0.09 - out.ParamMouthForm) * concern;
       out.ParamMouthX = closed * 0.3;
     }
     for (const p of PARAM_DEFINITIONS) {

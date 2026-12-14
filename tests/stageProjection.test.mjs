@@ -43,6 +43,70 @@ const fixture = () => {
 const modes = ['auto', 'live', 'manual', 'face', 'upper', 'full'];
 const start = { seq: 5, cueId: 'a', status: 'started', level: 0.64, timeMs: 0 };
 
+const redrawCue = {
+  ...start, level: 0, emotion: 'excited', expression: 'pout', motionPreset: 'void_shrug',
+  durationMs: 4800, question: { untilMs: 2000, prop: 'prop_drop' }, props: { prop_drop: true },
+};
+const next = (actor, timeMs, level = 0, held) => {
+  actor.audio({ ...start, status: 'playing', timeMs, level }, timeMs);
+  return { ...actor.sample(timeMs, .02, held).params };
+};
+
+test('the question is gentle until the invitation, then restores selected eyes and retires the drop once', () => {
+  const { actor, patches } = fixture();
+  actor.audio(redrawCue, 0);
+  for (let ms = 0; ms < 1800; ms += 20) next(actor, ms);
+  assert.ok(actor.pose.ParamEyeStarry < .01 && actor.pose.ParamMouthForm < .13);
+  assert.ok(actor.pose.ParamBrowRY > actor.pose.ParamBrowLY);
+  assert.equal(patches.length, 1);
+  let prev = 0;
+  for (let ms = 1800; ms < 2350; ms += 20) {
+    const eyes = next(actor, ms).ParamEyeStarry;
+    assert.ok(eyes >= prev && eyes - prev < .12);
+    prev = eyes;
+  }
+  assert.ok(prev > .79 && actor.pose.ParamMouthForm > .9);
+  actor.audio({ ...start, status: 'ended' }, 2400);
+  assert.deepEqual(patches, [{ prop_drop: true }, { prop_drop: false }]);
+});
+
+test('an interrupted question cleans up only its own prop and a manual face wins immediately', () => {
+  for (const manual of [true, false]) {
+    const { actor, patches } = fixture();
+    actor.audio(redrawCue, 0);
+    next(actor, 450);
+    if (manual) actor.configure({ seq: 7, props: { prop_drop: true }, emotion: 'surprised' }, 460);
+    for (let ms = 470; ms < 850; ms += 20) next(actor, ms);
+    assert.ok(Math.abs(actor.pose.ParamEyeStarry - (manual ? .4 : 0)) < .001);
+    actor.audio({ ...start, status: 'interrupted' }, 865);
+    assert.deepEqual(patches, [{ prop_drop: true }, { prop_drop: manual }]);
+  }
+});
+
+test('a question never steals mouth movement or live eyes, and requires a valid two-part cue', () => {
+  for (const overrides of [{ nameReading:true }, { live:true }, { silent:true }, { rejoin:true },
+    { motionPreset:'name_read' }, ...[NaN, Infinity, 0, '2000', 4800, 4600].map(untilMs => ({question:{untilMs}}))]) {
+    const { actor } = fixture();
+    actor.audio({ ...redrawCue, ...overrides }, 0);
+    assert.equal(actor.cue.question, undefined);
+  }
+  for (const mode of ['auto', 'face', 'upper', 'full']) {
+    const { actor } = fixture(), ref = fixture().actor;
+    for (const endpoint of [actor, ref]) {
+      endpoint.configure({ seq: 1, mode }, 0);
+      endpoint.audio({ ...redrawCue, question: endpoint === ref ? undefined : redrawCue.question }, 0);
+    }
+    for (let ms = 0; ms < 1100; ms += 20) {
+      const args = [ms, .64, { ParamEyeStarry: .33, ParamBrowRY: -.5 }];
+      const pose = next(actor, ...args), plain = next(ref, ...args);
+      for (const key of ['ParamMouthOpenY', 'ParamMouthForm', 'ParamMouthFunnel', 'ParamMouthPucker']) {
+        assert.equal(pose[key], plain[key]);
+      }
+      if (mode !== 'auto') assert.deepEqual(pose, plain);
+    }
+  }
+});
+
 test('mouth rejoin preserves a newer gesture and face and ignores stale motion, costume and wink', () => {
   const { actor, patches, reports } = fixture();
   actor.audio({ ...start, durationMs: 4000, expression: 'amused', props: { fan: true } }, 0);
@@ -299,6 +363,59 @@ test('only final audio drives the mouth, including a duration-less live source w
   for (let i = 0; i < 15; i++) actor.sample(4000 + i * 16, 0.016, { ParamMouthOpenY: 1 });
   assert.equal(actor.pose.ParamMouthOpenY, 0);
   assert.deepEqual(reports.map(r => r[0]), ['started','ended']);
+});
+
+test('names and the brief nod stay attentive across every personality and emotion, then applause returns', () => {
+  for (const personality of ['lively', 'playful', 'warm', 'calm', 'formal']) {
+    for (const emotion of ['neutral', 'happy', 'excited', 'surprised', 'tense', 'touched', 'playful']) {
+      const { actor } = fixture();
+      actor.configure({ seq: 1, personality, emotion, expression: 'shocked' }, 0);
+      actor.audio({ ...start, nameReading: true, durationMs: 1600, expression: 'focused' }, 0);
+      for (let time = 16; time <= 1280; time += 16) {
+        if (time === 640) actor.configure({ seq: 2, emotion, expression: 'amused' }, time);
+        const level = time <= 992 ? 0.64 : 0;
+        actor.audio({ ...start, status: 'playing', timeMs: time, level }, time);
+        const { params: p, expressionParts } = actor.sample(time, 0.016);
+        if (time < 448) continue;
+        assert.ok(p.ParamEyeStarry < 0.001 && p.ParamEyeLOpen > 0.89);
+        assert.ok(Math.abs(p.ParamBrowLY + 0.06) < 0.003 && Math.abs(p.ParamBrowRY + 0.06) < 0.003);
+        assert.equal(expressionParts, undefined);
+        if (level) assert.ok(p.ParamMouthOpenY > 0.28);
+        if (time === 1280) {
+          assert.equal(p.ParamMouthOpenY, 0);
+          assert.ok(Math.abs(p.ParamMouthForm - 0.16) < 0.001);
+        }
+      }
+      actor.audio({ ...start, status: 'ended' }, 1280);
+      actor.configure({ seq: 3, expression: 'happy', motionPreset: 'name_nod', durationMs: 430,
+        keyframes: [{ t: 0.16, params: { ParamAngleY: -6 } }, { t: 0.43, params: { ParamAngleY: 0 } }] }, 1280);
+      let down = 0;
+      for (let time = 1296; time <= 1696; time += 16) {
+        const { params: p } = actor.sample(time, 0.016);
+        down = Math.min(down, p.ParamAngleY);
+        assert.ok(p.ParamEyeStarry < 0.001 && Math.abs(p.ParamBrowLY + 0.06) < 0.003);
+      }
+      assert.ok(down < -1);
+      assert.equal(actor.emotion, emotion);
+      actor.audio({ ...start, seq: 6, cueId: 'next', durationMs: 1200 }, 1700);
+      for (let time = 1716; time < 2300; time += 16) actor.sample(time, 0.016);
+      if (emotion === 'excited') assert.ok(actor.pose.ParamEyeStarry > 0.79);
+    }
+  }
+});
+
+test('a rejoined name preserves camera eyes and brows and excludes camera jaw and stale mood', () => {
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper', emotion: 'excited', expression: 'amused' }, 0);
+  actor.audio({ ...start, nameReading: true, rejoin: true, durationMs: 2000, level: 0 }, 15);
+  for (let time = 16; time < 700; time += 16) {
+    actor.sample(time, 0.016, { ParamEyeLOpen: 0.34, ParamBrowLY: -0.4, ParamMouthOpenY: 0.99 });
+  }
+  assert.ok(Math.abs(actor.pose.ParamEyeLOpen - 0.34) < 0.001);
+  assert.ok(Math.abs(actor.pose.ParamBrowLY + 0.4) < 0.002);
+  assert.ok(actor.pose.ParamEyeStarry < 0.001);
+  assert.equal(actor.pose.ParamMouthOpenY, 0);
+  assert.equal(actor.emotion, 'excited');
 });
 
 test('independent mixed-language spans, explicit Japanese Han name, exact supplied timing, no tag-shaped vowels', () => {
