@@ -7,9 +7,13 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const [bridgeFile, name = 'onigiri-mc-rehearsal.html', kind = 'poses', extra] = process.argv.slice(2);
+const [bridgeFile, name = 'onigiri-mc-rehearsal.html', kind = 'poses', ...flags] = process.argv.slice(2);
 const speech = kind === 'speech' || kind === 'whole';
-if (!['poses', 'speech', 'whole'].includes(kind) || extra != null) throw Error('Choose poses, speech or whole');
+const extra = flags.length === 1 && flags[0] === '--extra';
+if (!['poses', 'speech', 'whole'].includes(kind) || (flags.length && !extra))
+  throw Error('Choose poses, speech or whole [--extra]');
+if ((extra && kind !== 'whole') || extra !== (name === 'onigiri-whole-v2.html'))
+  throw Error('Use onigiri-whole-v2.html whole --extra for the ten-pair rehearsal.');
 if (!bridgeFile || basename(name) !== name || !/^[\w-]+\.html$/.test(name))
   throw Error('Usage: node scripts/build-stage-rehearsal.mjs <path to the show server/avatarBridge.js> [name.html] [poses|speech|whole]');
 const { TARGET_CHARACTER_ID, MOTION_PRESETS, buildAvatarPartsPatch } = createRequire(import.meta.url)(resolve(bridgeFile));
@@ -56,7 +60,8 @@ if (bytes.some(([id, result]) => /mediapipe|stageCamera|fullBodyMocap/i.test(id)
 let programme = { scenes, nod: MOTION_PRESETS.name_nod };
 if (speech) {
   const { voiceIndex, wholeIndex } = await import('./voice-index.mjs');
-  programme = await (kind === 'whole' ? wholeIndex : voiceIndex)(show, resolve(bridgeFile));
+  programme = kind === 'whole' ? await wholeIndex(show, resolve(bridgeFile), { extra }) :
+    await voiceIndex(show, resolve(bridgeFile));
 }
 const payload = { id: pack.id, render: pack.render, props: pack.props, rig, ...programme };
 const page = (await read('scripts/' + preview + '.html'))

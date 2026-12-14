@@ -6,19 +6,23 @@ import { Live2DPhysicsEngine } from '../src/engine/physics.ts';
 import { Live2DWebGLRenderer } from '../src/engine/webglRenderer.ts';
 
 const $ = id => document.getElementById(id);
-const { id, rig, render, props, takes, titles, scenes, voices, moods, styles, kind } = JSON.parse($('data').textContent);
+const { id, rig, render, props, takes, titles, scenes, voices, moods, styles, kind, extra } = JSON.parse($('data').textContent);
 const whole = kind === 'whole';
+const tenPairs = whole && extra === true;
 const versions = { A: 'A · 原節奏', B: 'B · AI 全句' };
 const prompts = {
   countdown: '「準備好未」之後，有冇留位畀台下應？倒數嗰三拍夠唔夠力？',
   congrats: '「恭喜晒」聽唔聽到笑意？留意「得獎同事」四個字有冇趕住收尾。',
   bonus_hype: '開頭聲「嘩」似唔似真係有驚喜？最後嗰句有冇帶動到全場一齊嗌？',
+  claim_remind: '「上台領獎」之後有冇停一停？「一齊影張靚相」聽落似唔似笑住邀請大家？',
+  void_redraw: '問完「暫時唔喺現場？」有冇留一拍？到「準備補抽」嗰陣，氣氛有冇帶返起？',
 };
 if (whole) {
   document.body.dataset.kind = 'whole';
+  if (tenPairs) document.body.dataset.extra = 'true';
   document.title = '飯糰全句試演 · 香港粵語';
   document.querySelector('h1').textContent = '飯糰全句試演';
-  document.querySelector('.headline').textContent = '香港粵語　／　兩把聲 × 三句對白';
+  document.querySelector('.headline').textContent = '香港粵語　／　兩把聲 × ' + (tenPairs ? '五' : '三') + '句對白';
   const ui = $('whole-ui').content;
   $('styles').parentElement.replaceWith(ui.querySelector('#focus'));
   $('moods').parentElement.remove();
@@ -132,6 +136,8 @@ function stop(message = '已停止', finished = false) {
 
 function play(compare, pair = false) {
   if ((compare && $('compare').disabled) || (whole && $('play').disabled)) return;
+  if (tenPairs && (location.protocol !== 'file:' || location.hostname))
+    return stop('請直接開啟本機 onigiri-whole-v2.html 試聽。');
   stop('載入試音…');
   const choice = { ...(compare && !whole ? reference : selected) };
   display(choice, compare);
@@ -140,7 +146,7 @@ function play(compare, pair = false) {
   const audio = new Audio();
   const cue = { seq: ++seq, cueId: 'take-' + seq, durationMs: take.ms };
   const job = active = { audio, take, cue, playing: false };
-  const folder = whole && !compare ? 'demo-whole-v1' : 'demo-speech-v1';
+  const folder = whole && !compare ? (tenPairs ? 'demo-whole-v2' : 'demo-whole-v1') : 'demo-speech-v1';
   $('stop').disabled = false;
   const failed = () => {
     if (active === job) stop('未能播放，請檢查本機 ' + folder + ' 音檔。');
@@ -152,7 +158,8 @@ function play(compare, pair = false) {
       compare ? '正播放參考組合' : '正播放所選組合';
     if (loaded) {
       actor.audio({ ...cue, status: 'started', motionPreset: scene.motionPreset, props: scene.props,
-        keyframes: plan?.frames ?? scene.keyframes, expression: take.expression, emotion: choice.moods,
+        question: plan?.question, keyframes: plan?.frames ?? scene.keyframes,
+        expression: take.expression, emotion: choice.moods,
         personality: choice.styles, timeMs: 0, level: 0 }, now);
       request();
     }

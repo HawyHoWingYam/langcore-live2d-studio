@@ -85,15 +85,18 @@ export async function voiceIndex(show, bridgeFile) {
 }
 
 // Read the two fixed, synthetic packs at build time. Verify their lineage
-// before projecting just six public pairs; never pass either manifest to JS.
-export async function wholeIndex(show, bridgeFile) {
+// before projecting six or ten public pairs. Keep both manifests out of the page.
+export async function wholeIndex(show, bridgeFile, { extra = false } = {}) {
   const require = createRequire(import.meta.url);
   const bridge = require(bridgeFile);
   const { digest, SOUNDBOARD_PRESETS } = require(join(show, 'server/speechPlan.js'));
   const { readBytes } = require(join(show, 'server/audioPacks.js'));
   const { physical } = require(join(show, 'server/testing/demoBackup.js'));
-  const { inventory, readWav } = require(join(show, 'server/testing/demoWhole.js'));
-  const folders = { A: join(show, 'artifacts/demo-speech-v1'), B: join(show, 'artifacts/demo-whole-v1') };
+  const { inventory, inventoryExtra, EXTRA_VERSION, readWav } = require(join(show, 'server/testing/demoWhole.js'));
+  if (extra && (EXTRA_VERSION !== 'demo-whole-v2' || typeof inventoryExtra !== 'function'))
+    throw Error('Install the demo-whole-v2 rehearsal validator before building this preview.');
+  const folders = { A: join(show, 'artifacts/demo-speech-v1'),
+    B: join(show, 'artifacts', extra ? EXTRA_VERSION : 'demo-whole-v1') };
   physical(join(show, 'artifacts'));
   for (const dir of Object.values(folders)) {
     physical(dir);
@@ -106,9 +109,10 @@ export async function wholeIndex(show, bridgeFile) {
       db.whole?.baseManifestSha256 !== digest(base))
     throw Error('The rehearsal comparison and its original demo must be the same revision.');
   const original = inventory(JSON.parse(base.toString('utf8')), false);
-  const updated = inventory(db, true);
+  const updated = extra ? inventoryExtra(db) : inventory(db, true);
   const scenes = {}, takes = {};
   const chosen = { countdown: titles.countdown, congrats: titles.congrats, bonus_hype: titles.bonus_hype };
+  if (extra) Object.assign(chosen, { claim_remind: titles.claim_remind, void_redraw: titles.void_redraw });
   for (const [scene, title] of Object.entries(chosen)) {
     const { text } = SOUNDBOARD_PRESETS.find(cue => cue.id === scene);
     for (const voice of Object.keys(voices)) {
@@ -132,7 +136,9 @@ export async function wholeIndex(show, bridgeFile) {
       }
     }
   }
-  if (new Set(Object.values(takes).map(t => t.sha)).size !== 12)
-    throw Error('Expected twelve distinct original and whole-line takes.');
-  return { kind: 'whole', voices, styles: { lively: '元氣' }, moods: { excited: '興奮' }, titles: chosen, takes, scenes };
+  const count = extra ? 20 : 12;
+  if (Object.keys(takes).length !== count || new Set(Object.values(takes).map(t => t.sha)).size !== count)
+    throw Error('Expected ' + count + ' distinct original and whole-line takes.');
+  return { kind: 'whole', ...(extra ? { extra: true } : {}), voices, styles: { lively: '元氣' },
+    moods: { excited: '興奮' }, titles: chosen, takes, scenes };
 }
