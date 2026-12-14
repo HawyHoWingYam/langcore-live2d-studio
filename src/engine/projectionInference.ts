@@ -163,11 +163,16 @@ export class ProjectionInference {
 
 // On the CPU path, a slow body detector must not delay the next blink.
 // One detector owns each model and may hold at most one transferred frame.
-// The face samples every camera tick. Hands and pose alternate at half rate.
+// Face tries each camera tick and pose every other tick. An extra CPU
+// hand worker on larger machines allows one inference every third tick
+// without queuing behind a slow result or driving all models at 30 Hz.
 export class ParallelProjectionInference {
   private face: ProjectionInference;
   private hand: ProjectionInference;
   private pose: ProjectionInference;
+  private paired: ProjectionInference;
+  private usePair = false;
+  private handAt = -Infinity;
   private body = false;
   private readonly headGuide = new HeadGuide();
   private guideFullBody = false;
@@ -182,6 +187,11 @@ export class ParallelProjectionInference {
   ) {
     const slot = (detector: ProjectionDetector) => new ProjectionInference(onFailure, (sample, fps, missed) => {
       if (detector === 'face') this.fps = fps;
+      // Results from different hand graphs can complete in reverse order.
+      if (detector === 'hand') {
+        if (this.handAt >= sample.frameAt) return;
+        this.handAt = sample.frameAt;
+      }
       // Only the accepted, current-revision pose can guide the face worker.
       const { headRegion, ...measurements } = sample;
       if (this.guideFullBody && detector === 'pose') {
@@ -192,14 +202,20 @@ export class ParallelProjectionInference {
     this.face = slot('face');
     this.hand = slot('hand');
     this.pose = slot('pose');
+    this.paired = slot('hand');
+  }
+
+  private get detectors() {
+    const slots = [this.face, this.hand, this.pose];
+    if (this.usePair) slots.push(this.paired);
+    return slots;
   }
 
   async prepare(cpuOnly: boolean) {
-    // A simultaneous first compilation of all three graphs can starve
-    // the live audio worker. Stagger initialization only. After preparation,
-    // the three independent slots still process their frames in parallel.
+    // Stagger graph compilation so the live audio worker can keep up.
+    this.usePair = cpuOnly && typeof navigator !== 'undefined' && navigator.hardwareConcurrency >= 8;
     const generation = this.preparation;
-    for (const detector of [this.face, this.hand, this.pose]) {
+    for (const detector of this.detectors) {
       if (generation !== this.preparation) throw new Error('Tracking preparation cancelled');
       await detector.prepare(cpuOnly);
     }
@@ -207,19 +223,18 @@ export class ParallelProjectionInference {
   }
 
   configure(config: FaceTrackingConfig) {
-    this.face.configure(config);
-    this.hand.configure(config);
-    this.pose.configure(config);
+    for (const detector of this.detectors) detector.configure(config);
     this.setMapping(config);
   }
 
   get acceptingFrames() {
-    return this.face.acceptingFrames || (this.body && (this.hand.acceptingFrames || this.pose.acceptingFrames));
+    return this.face.acceptingFrames || (this.body &&
+      (this.hand.acceptingFrames || this.pose.acceptingFrames || (this.usePair && this.paired.acceptingFrames)));
   }
 
   async reconfigure(config: FaceTrackingConfig, cpuOnly: boolean, expiredBefore: number) {
     this.setMapping(config);
-    await Promise.all([this.face, this.hand, this.pose].map(slot => slot.reconfigure(config, cpuOnly, expiredBefore)));
+    await Promise.all(this.detectors.map(slot => slot.reconfigure(config, cpuOnly, expiredBefore)));
   }
 
   private setMapping(config: FaceTrackingConfig) {
@@ -227,6 +242,7 @@ export class ParallelProjectionInference {
     this.body = config.enablePoseTracking;
     this.guideFullBody = this.body && config.poseMode === 'full';
     this.turn = this.fps = 0;
+    this.handAt = -Infinity;
     this.lastTime = -1;
   }
 
@@ -239,7 +255,15 @@ export class ParallelProjectionInference {
     if (video.readyState < 2 || video.currentTime === this.lastTime) return;
     this.lastTime = video.currentTime;
     this.face.process(video, missed, this.headGuide.current(performance.now()));
-    if (this.body) (this.turn++ % 2 ? this.hand : this.pose).process(video, 0);
+    if (!this.body) return;
+    if (!this.usePair) {
+      (this.turn++ % 2 ? this.hand : this.pose).process(video, 0);
+    } else {
+      const t = this.turn++ % 6;
+      if (!(t % 2)) this.pose.process(video, 0);
+      if (t === 1) this.hand.process(video, 0);
+      if (t === 4) this.paired.process(video, 0);
+    }
   }
 
   stop() {
@@ -247,6 +271,7 @@ export class ParallelProjectionInference {
     this.headGuide.reset();
     this.face.stop();
     this.hand.stop();
+    this.paired.stop();
     this.pose.stop();
     this.body = false;
   }
@@ -256,6 +281,7 @@ export class ParallelProjectionInference {
     this.headGuide.reset();
     this.face.dispose();
     this.hand.dispose();
+    this.paired.dispose();
     this.pose.dispose();
     this.body = false;
   }

@@ -29,7 +29,7 @@ function fakeStream() {
 
 // Only in-memory sources. A successful transfer gives ownership to the worker,
 // which either closes the frame after analysis or relinquishes it on termination.
-function harness(t, parallel = false) {
+function harness(t, parallel = false, hardwareConcurrency = 4) {
   const workers = [], frames = [], streams = [], reports = [], errors = [], samples = [];
   const clock = { now: 100 };
   const transfer = new Set();
@@ -85,7 +85,7 @@ function harness(t, parallel = false) {
       return stream;
     },
   };
-  replace(t, 'navigator', { mediaDevices: media });
+  replace(t, 'navigator', { mediaDevices: media, hardwareConcurrency });
   const callbacks = new Map();
   let id = 0, presented = 0;
   const video = {
@@ -116,7 +116,7 @@ function harness(t, parallel = false) {
     const boot = camera.configure(mode, { startCamera: true, deviceId });
     await flush();
     if (parallel) {
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < (hardwareConcurrency >= 8 ? 4 : 3); i++) {
         workers.at(-1)?.ready();
         await flush();
       }
@@ -747,6 +747,71 @@ test('graph startup staggers compilation, reuses idle workers and cannot resume 
   await h.start('full');
   assert.equal(h.streams.length, 1);
   assert.equal(h.workers.length, 4);
+});
+
+test('two CPU hand workers expire old results, share no permits and stop in face mode', async t => {
+  const h = harness(t, true, 8);
+  await h.start('full');
+  const [face, first, pose, second] = h.workers;
+  assert.deepEqual(h.workers.map(w => w.last('prepare').detector), ['face','hand','pose','hand']);
+  const result = hands => ({ hands, face: false, params: {} });
+  const tick = () => {
+    h.video.tick();
+    face.result(face.last('frame'), sample(2));
+    const frame = pose.last('frame');
+    if (frame && !frame.frame.closes) pose.result(frame, {pose: true, face: false, params: {ParamLegL: 0, ParamLegR: 0}});
+  };
+  for (let i = 0; i < 5; ++i) tick();
+  const a = first.last('frame'), b = second.last('frame');
+  assert.equal(b.at - a.at, 99);
+  second.result(b, result(['L','R']));
+  first.result(a, result([]));
+  assert.equal(h.camera.data.status(h.clock.now).leftHandAgeMs, 0);
+  assert.equal(h.camera.data.status(h.clock.now).rightHand, true);
+  await h.camera.configure('full', { calibrate: true });
+  assert.ok(face.last('calibrate') && pose.last('calibrate'));
+  assert.equal(first.last('calibrate'), undefined);
+  assert.equal(second.last('calibrate'), undefined);
+  for (let i = 0; i < 12; ++i) tick();
+  const count = worker => worker.messages.filter(m => m.type === 'frame').length;
+  assert.deepEqual(h.workers.map(count), [17, 2, 9, 2]);
+  const pending = second.last('frame');
+  await h.camera.configure('face', {deviceId:'camera-1'});
+  second.result(pending, result(['L','R']));
+  for (let i = 0; i < 6; ++i) tick();
+  assert.deepEqual(h.workers.map(count), [23, 2, 9, 2]);
+  assert.equal(h.camera.data.status(h.clock.now).rightHand, false);
+  assert.equal(h.streams.length, 1);
+});
+
+test('a manual rearm replaces only a blocked second hand worker', async t => {
+  const h = harness(t, true, 12);
+  await h.start('upper');
+  const [face, first, pose, second] = h.workers;
+  for (let i = 0; i < 55; i++) {
+    h.video.tick();
+    for (const [worker, data] of [[face, sample(6)],
+      [first, {face:false, hands:['L','R'], params:{}}],
+      [pose, {face:false, pose:true, params:{}}]]) {
+      const frame = worker.last('frame');
+      if (frame && !frame.frame.closes) worker.result(frame, data);
+    }
+  }
+  assert.equal(h.workers.length, 4);
+  const old = second.last('frame');
+  assert.ok(h.clock.now - old.at >= 1500);
+  const restart = h.camera.configure('upper', { startCamera: true, deviceId:'camera-1' });
+  await h.flush();
+  assert.equal(second.terminations, 1);
+  assert.equal(old.frame.closes, 1);
+  assert.equal(h.workers.length, 5);
+  const next = h.workers.at(-1);
+  assert.equal(next.last('prepare').detector, 'hand');
+  next.ready();
+  await restart;
+  assert.equal(next.last('configure').newSource, true);
+  for (const stable of [face, first, pose]) assert.equal(stable.terminations, 0);
+  assert.equal(h.streams.length, 1);
 });
 
 test('parallel CPU slots isolate a slow hand or body result from consecutive blinks', async t => {
