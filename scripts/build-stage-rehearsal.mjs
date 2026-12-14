@@ -47,6 +47,7 @@ const show = dirname(dirname(resolve(bridgeFile)));
 const preview = speech ? 'voice-rehearsal' : 'rehearsal';
 const { outputFiles, metafile } = await build({
   entryPoints: [join(root, 'scripts/' + preview + '.js')], bundle: true, write: false, minify: true,
+  alias: speech ? { '@show/cue-beats': join(show, 'product/src/lottery/cueBeats.cjs') } : {},
   metafile: true, target: 'es2022', format: 'iife', platform: 'browser', legalComments: 'none',
 });
 const bytes = Object.entries(Object.values(metafile.outputs)[0].inputs);

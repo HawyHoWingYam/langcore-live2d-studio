@@ -1,3 +1,4 @@
+import { phraseMotion } from '@show/cue-beats';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
 import { StagePerformance } from '../src/engine/stagePerformance.ts';
 import { StageAppearance, stagePhysics, stageView } from '../src/engine/stageAppearance.ts';
@@ -135,6 +136,7 @@ function play(compare, pair = false) {
   const choice = { ...(compare && !whole ? reference : selected) };
   display(choice, compare);
   const { scene, take } = displayed;
+  const plan = phraseMotion(selected.titles, scene.motionPreset, take.levels);
   const audio = new Audio();
   const cue = { seq: ++seq, cueId: 'take-' + seq, durationMs: take.ms };
   const job = active = { audio, take, cue, playing: false };
@@ -150,7 +152,7 @@ function play(compare, pair = false) {
       compare ? '正播放參考組合' : '正播放所選組合';
     if (loaded) {
       actor.audio({ ...cue, status: 'started', motionPreset: scene.motionPreset, props: scene.props,
-        keyframes: scene.keyframes, expression: take.expression, emotion: choice.moods,
+        keyframes: plan?.frames ?? scene.keyframes, expression: take.expression, emotion: choice.moods,
         personality: choice.styles, timeMs: 0, level: 0 }, now);
       request();
     }
