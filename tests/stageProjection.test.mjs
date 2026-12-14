@@ -107,6 +107,48 @@ test('a question never steals mouth movement or live eyes, and requires a valid 
   }
 });
 
+test('a static manual pose releases chewing or dancing, not speech, with a smooth return', () => {
+  const {actor, reports} = fixture();
+  function startPose(seq, now, motionPreset, params) {
+    assert.equal(actor.configure({ seq, mode:'manual', motionPreset, replaceGesture:true,
+      keyframes:[{t:0, params}, {t:1.7, params}] }, now), true);
+  }
+  const sample = ms => actor.sample(ms, .016).params;
+  startPose(1, 0, 'feast_chew', { ParamMouthOpenY:.8, ParamCheekPuff:.52 });
+  for (let t=0; t<=160; t+=16) sample(t);
+  assert.ok(sample(176).ParamMouthOpenY > .5);
+  actor.configure({ seq:2, mode:'manual', emotion:'happy', keyframes:[] },180);
+  assert.ok(sample(192).ParamMouthOpenY > .5, 'emotion update must keep the current gesture');
+  assert.equal(actor.configure({ seq:1, replaceGesture:true },200), false);
+  assert.ok(sample(208).ParamMouthOpenY > .5, 'out of order rest command');
+  actor.configure({ seq:3, expression:'default', replaceGesture:true, keyframes:[] },210);
+  for (let t=224; t<=1850; t+=16) {
+    const p = sample(t);
+    if (t>=560) {
+      assert.equal(p.ParamMouthOpenY,0);
+      assert.ok(Math.abs(p.ParamCheekPuff)<.022);
+    }
+  }
+  actor.audio({ ...start, text:'恭喜晒！', durationMs:3000 },2000);
+  startPose(6,2000,'dance_groove',{ ParamLegL:.8, ParamLegR:.7 });
+  for (let t=2000; t<=2224; t+=16) sample(t);
+  const raised=sample(2240).ParamLegL;
+  assert.ok(raised>.42);
+  actor.configure({ seq:7, expression:'happy', props:{mic:true}, keyframes:[], replaceGesture:true },2241);
+  const easing=sample(2256).ParamLegL;
+  assert.ok(easing>0 && easing<raised, 'leg eases down instead of snapping');
+  for (let t=2272; t<=3250; t+=16) {
+    actor.audio({ ...start, status:'playing', timeMs:t-2000 },t);
+    const p=sample(t);
+    if(t>=2624) {
+      assert.ok(p.ParamLegL<.023 && p.ParamLegR<.023);
+      assert.ok(p.ParamMouthOpenY>.1, 'speech still drives the mouth');
+    }
+  }
+  actor.audio({ ...start, status:'ended' },3260);
+  assert.deepEqual(reports.map(r=>r[0]),['started','ended']);
+});
+
 test('mouth rejoin preserves a newer gesture and face and ignores stale motion, costume and wink', () => {
   const { actor, patches, reports } = fixture();
   actor.audio({ ...start, durationMs: 4000, expression: 'amused', props: { fan: true } }, 0);

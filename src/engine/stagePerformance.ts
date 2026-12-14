@@ -19,6 +19,8 @@ interface Acting {
 
 export interface StageConfig extends Acting, CameraCommand {
   seq: number;
+  /** A manual static pose also supersedes an older gesture. */
+  replaceGesture?: boolean;
   mode?: StageMode;
 }
 
@@ -236,8 +238,12 @@ export class StagePerformance {
       if (question.prop && message.props && Object.hasOwn(message.props, question.prop)) question.prop = undefined;
     }
     this.applyActing(message, now);
+    // A static pose removes its predecessor's motion targets. The existing
+    // per-channel easing still settles the body. Keep the speech clock, lips,
+    // and camera ownership intact, including during a costume change.
     if (message.keyframes?.length || message.motionPreset)
       this.gesture = visualMotion(message, now, this.pose);
+    else if (message.replaceGesture === true) this.gesture = null;
     return true;
   }
 
