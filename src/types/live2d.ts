@@ -101,6 +101,8 @@ export interface Live2DPartMeta {
   opacity: number;
   clipBy?: string;
   poseTag?: string;
+  /** Optional canvas-pixel grip anchor for hand-held props or arm grip reconciliation. */
+  gripAnchor?: [number, number];
 }
 
 export interface ExpressionPreset {
@@ -263,6 +265,14 @@ export function createDefaultTrackingConfig(
   return mergeTrackingConfig(DEFAULT_FACE_TRACKING_CONFIG, overrides);
 }
 
+export type InferenceDelegate = 'GPU' | 'CPU' | null;
+
+export interface DetectorDelegates {
+  face: InferenceDelegate;
+  hand: InferenceDelegate;
+  pose: InferenceDelegate;
+}
+
 export interface TrackingTelemetry {
   active: boolean;
   fps: number;
@@ -281,6 +291,7 @@ export interface TrackingTelemetry {
   activeGesture?: string | null;
   activeGestureLabel?: string | null;
   degradedLevel?: 'none' | 'pose_off' | 'hand_throttled' | 'face_only';
+  delegates?: DetectorDelegates;
   error?: string;
 }
 

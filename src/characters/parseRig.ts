@@ -316,6 +316,16 @@ export function parseRigManifest(
     if (typeof entry.poseTag === 'string' && entry.poseTag.length > 0) {
       meta.poseTag = entry.poseTag;
     }
+    if (entry.gripAnchor !== undefined) {
+      const rawGrip = asPair(entry.gripAnchor, `parts[${idx}].gripAnchor`);
+      if (schema === 2 || rawGrip[0] > 1.5 || rawGrip[1] > 1.5) {
+        meta.gripAnchor = [rawGrip[0], rawGrip[1]];
+      } else if (legacyLocalPivots) {
+        meta.gripAnchor = [bounds.x + rawGrip[0] * bounds.w, bounds.y + rawGrip[1] * bounds.h];
+      } else {
+        meta.gripAnchor = [rawGrip[0] * canvasWidth, rawGrip[1] * canvasHeight];
+      }
+    }
     return meta;
   });
 
@@ -359,7 +369,7 @@ export function parseRigManifest(
     headPivot.join(','),
     neckPivot.join(','),
     bust ? `${bust.left.join(',')}|${bust.right.join(',')}|${bust.radius.join(',')}|${bust.amount}` : 'nobust',
-    parts.map((p) => `${p.id}:${p.zIndex}:${p.bounds.x},${p.bounds.y},${p.bounds.w},${p.bounds.h}:${p.pivot[0].toFixed(1)},${p.pivot[1].toFixed(1)}:${p.meshCols}x${p.meshRows}:${p.src}:${p.clipBy ?? ''}`).join('|'),
+    parts.map((p) => `${p.id}:${p.zIndex}:${p.bounds.x},${p.bounds.y},${p.bounds.w},${p.bounds.h}:${p.pivot[0].toFixed(1)},${p.pivot[1].toFixed(1)}:${p.meshCols}x${p.meshRows}:${p.src}:${p.clipBy ?? ''}${p.gripAnchor ? `:g=${p.gripAnchor[0].toFixed(1)},${p.gripAnchor[1].toFixed(1)}` : ''}`).join('|'),
   ].join('#');
 
   return {

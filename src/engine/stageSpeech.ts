@@ -12,7 +12,7 @@ export interface StageSegment {
   visemes?: { startMs: number; endMs: number; viseme: Viseme }[];
 }
 
-type Mark = { startMs: number; endMs: number; viseme: Viseme | null };
+type Mark = { startMs: number; endMs: number; viseme: Viseme | null; aligned?: boolean };
 const vowels = new Map(VOWEL_PRESETS.map((item) => [item.id, item.params]));
 const clean = (s: string) => s.replace(/\[\/?(?:JA|YUE|EN)\]/gi, '').trim();
 
@@ -20,8 +20,10 @@ const clean = (s: string) => s.replace(/\[\/?(?:JA|YUE|EN)\]/gi, '').trim();
 // interpretation of the neighbouring Cantonese words or pronounce "[JA]".
 export function speechSegments(text: string, supplied?: StageSegment[]): StageSegment[] {
   if (Array.isArray(supplied) && supplied.length) {
-    return supplied.slice(0, 256).filter((s) => typeof s?.text === 'string')
-      .map((s) => ({ ...s, text: clean(s.text.slice(0, 2048)) })).filter((s) => s.text);
+    return supplied.slice(0, 256)
+      .filter((s) => s && (typeof s.text === 'string' || (Array.isArray(s.visemes) && s.visemes.length > 0)))
+      .map((s) => ({ ...s, text: typeof s.text === 'string' ? clean(s.text.slice(0, 2048)) : '' }))
+      .filter((s) => s.text || (Array.isArray(s.visemes) && s.visemes.length > 0));
   }
   const segments: StageSegment[] = [];
   let language: StageSegment['lang'] | undefined;
@@ -94,8 +96,20 @@ export function buildStageMouthMarks(text: string, durationMs: number, supplied?
     if (end <= start) continue;
     if (Array.isArray(span.visemes) && span.visemes.length > 0) {
       for (const m of span.visemes.slice(0, 1024)) {
-        if (m && vowels.has(m.viseme) && m.startMs >= start && m.endMs <= end && m.endMs > m.startMs)
-          marks.push({ startMs: m.startMs, endMs: m.endMs, viseme: m.viseme });
+        if (
+          m &&
+          vowels.has(m.viseme) &&
+          Number.isFinite(m.startMs) &&
+          Number.isFinite(m.endMs) &&
+          m.startMs >= start &&
+          m.startMs < end &&
+          m.endMs > m.startMs
+        ) {
+          const clippedEnd = Math.min(end, m.endMs);
+          if (clippedEnd > m.startMs) {
+            marks.push({ startMs: m.startMs, endMs: clippedEnd, viseme: m.viseme, aligned: true });
+          }
+        }
       }
     } else {
       const scale = (end - start) / weight;
@@ -114,6 +128,8 @@ export function stageMouth(marks: Mark[], ms: number, level: number) {
   const energy = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
   if (energy < 0.025) return { ...vowels.get('REST')! };
   const mark = marks.find((m) => m.startMs <= ms && ms < m.endMs);
+  // Explicit aligned REST marks cleanly close/suppress the mouth instead of flapping on noise.
+  if (mark?.aligned && mark.viseme === 'REST') return { ...vowels.get('REST')! };
   // Even approximate timing must follow the real output. An audible vowel at
   // a guessed pause still moves, and silence always closes the mouth.
   const shape = mark?.viseme && mark.viseme !== 'REST' ? vowels.get(mark.viseme) : undefined;

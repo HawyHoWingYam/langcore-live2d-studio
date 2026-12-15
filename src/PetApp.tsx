@@ -65,9 +65,9 @@ const PET_RENDER_OPTIONS: RenderOptions = {
   showPivots: false,
   showBounds: false,
   backgroundStyle: 'transparent',
-  zoom: 1.06,
+  zoom: 0.96,
   panX: 0,
-  panY: -0.04,
+  panY: -0.075,
 };
 
 const IDLE_TELEMETRY: TrackingTelemetry = {

@@ -150,6 +150,11 @@ interface UnifiedRigAnchors {
   hasHeaddressBase: boolean;
   headdressRootX: number;
   headdressRootY: number;
+  hasFaceBaseBounds: boolean;
+  faceBaseX: number;
+  faceBaseY: number;
+  faceBaseW: number;
+  faceBaseH: number;
 }
 
 const enum BustMode {
@@ -750,6 +755,7 @@ function computeUnifiedAnchors(
   const finL = partMap.get('head_fin_L');
   const finR = partMap.get('head_fin_R');
   const headdressBase = partMap.get('maid_headdress_base') ?? partMap.get('maid_headdress');
+  const faceBase = partMap.get('face_base');
 
   return {
     headBase0X,
@@ -797,6 +803,11 @@ function computeUnifiedAnchors(
     hasHeaddressBase: Boolean(headdressBase),
     headdressRootX: headdressBase ? headdressBase.rootX : 0,
     headdressRootY: headdressBase ? headdressBase.rootY : 0,
+    hasFaceBaseBounds: Boolean(faceBase),
+    faceBaseX: faceBase ? faceBase.meta.bounds.x : 0,
+    faceBaseY: faceBase ? faceBase.meta.bounds.y : 0,
+    faceBaseW: faceBase ? Math.max(1, faceBase.meta.bounds.w) : 1,
+    faceBaseH: faceBase ? Math.max(1, faceBase.meta.bounds.h) : 1,
   };
 }
 
@@ -862,10 +873,28 @@ export class Live2DWebGLRenderer {
   private fLiveHeadPivotX = 0;
   private fLiveHeadPivotY = 0;
   private fNeckless = false;
+  private fHasFaceBaseBounds = false;
+  private fFaceBaseX = 0;
+  private fFaceBaseY = 0;
+  private fFaceBaseW = 1;
+  private fFaceBaseH = 1;
+  private fNecklessFaceCenterY = 484;
   private fArmSpanL = 180;
   private fArmSpanR = 180;
+  private fArmPoseTagL?: string;
+  private fArmPoseTagR?: string;
+  private fArmGripL?: [number, number];
+  private fArmGripR?: [number, number];
+  private fCarryingPropL = false;
+  private fCarryingPropR = false;
   private fFistL?: PartRect;
   private fFistR?: PartRect;
+  private fTmpArmBaseAngle = 0;
+  private fTmpArmFlex = 0;
+  private fTmpArmStretch = 0;
+  private fTmpArmReachX = 0;
+  private fTmpArmReachY = 0;
+  private fTmpArmCuffScale = 1;
   private fLipY = 0;
   private fJawY = 0;
   private fBounceY = 0;
@@ -1558,6 +1587,41 @@ export class Live2DWebGLRenderer {
     depthParallaxY: number,
     perspScale: number
   ): void {
+    if (this.fNeckless) {
+      // Unified neckless mascot transform: bounded local 2.5D parallax inside the rice silhouette
+      // reconciled with face_base's 4x4 cubic FFD warp, then routed ONCE through evalBodyPointInPlace
+      // (which already applies squash, bounce, sway, breath, and 0.62 body roll — zero double deformation!).
+      const px = Math.max(-1, Math.min(1, depthParallaxX));
+      const py = Math.max(-1, Math.min(1, depthParallaxY));
+      const cx = this.fHeadBase0X;
+      const cy = this.fNecklessFaceCenterY;
+      let lx = x - cx;
+      let ly = y - cy;
+      const localRoll = this.fAzRad * 0.06;
+      if (Math.abs(localRoll) > 1e-5) {
+        const c = Math.cos(localRoll);
+        const s = Math.sin(localRoll);
+        const rx = lx * c - ly * s;
+        const ry = lx * s + ly * c;
+        lx = rx;
+        ly = ry;
+      }
+      const shrinkX = 1 - Math.abs(this.fAx) * perspScale * 0.65;
+      lx = lx * shrinkX + this.fAx * 7.5 * px;
+      const lxNorm = lx / 180;
+      ly += -this.fAy * 5.2 * py - (lxNorm * lxNorm) * this.fAy * 1.4 * px;
+      let warpDx = 0;
+      let warpDy = 0;
+      if (this.fHasFaceBaseBounds) {
+        const fu = Math.max(0, Math.min(1, (x - this.fFaceBaseX) / this.fFaceBaseW));
+        const fv = Math.max(0, Math.min(1, (y - this.fFaceBaseY) / this.fFaceBaseH));
+        evalCubicWarpDeltaInto(fu, fv, this.faceWarpDx, this.faceWarpDy, this.warpOut);
+        warpDx = this.warpOut[0];
+        warpDy = this.warpOut[1];
+      }
+      this.evalBodyPointInPlace(cx + lx + warpDx, cy + ly + warpDy, 1.0, true);
+      return;
+    }
     let rx = x - this.fHeadBase0X + this.fAx * 14.5 * depthParallaxX;
     let ry = y - this.fHeadBase0Y - this.fAy * 10.5 * depthParallaxY;
     const shrinkX = 1 - Math.abs(this.fAx) * perspScale;
@@ -1567,6 +1631,128 @@ export class Live2DWebGLRenderer {
     ry += symCurveY;
     this.tmpX = this.fLiveHeadPivotX + rx * this.fCosHeadRoll - ry * this.fSinHeadRoll;
     this.tmpY = this.fLiveHeadPivotY + rx * this.fSinHeadRoll + ry * this.fCosHeadRoll;
+  }
+
+  /**
+   * Shared neckless-mascot arm kinematics used identically by ARM_LIMB and PROP_HAND.
+   * Enforces pose-aware inward anti-burial clamps, outward anti-OOB margin guards,
+   * and verified screen-space chopsticks lift trajectory so hands & props stay in frame
+   * and clear of face_base across StageApp, PetApp, and upper-body mocap.
+   */
+  private evalNecklessArmMotion(
+    isLeftArm: boolean,
+    poseTag: string | undefined,
+    carrying: boolean,
+    armParam: number,
+    breath: number,
+    skirtSway: number,
+    bzRad: number
+  ): void {
+    const sideSign = isLeftArm ? -1 : 1; // +raise * sideSign lifts arm UP on screen
+    const clampedParam = Math.max(-1, Math.min(1, Number.isFinite(armParam) ? armParam : 0));
+    const breathRaise = (breath - 0.5) * 0.048;
+    const physAngle = skirtSway * 0.058 + bzRad * 0.25;
+    const physRaise = physAngle * sideSign;
+    const outwardLean = isLeftArm ? Math.max(0, bzRad) : Math.max(0, -bzRad);
+
+    this.fTmpArmReachX = 0;
+    this.fTmpArmReachY = 0;
+    this.fTmpArmFlex = 0;
+    this.fTmpArmStretch = 0;
+    this.fTmpArmCuffScale = 1;
+
+    if (poseTag === 'mic') {
+      const clampedMic = Math.max(-0.78, Math.min(0.34, clampedParam));
+      const raiseRad = Math.max(-0.44, Math.min(0.20, clampedMic * 0.56 + breathRaise + physRaise * 0.5));
+      this.fTmpArmBaseAngle = raiseRad * sideSign;
+      this.fTmpArmCuffScale = 0.6;
+      return;
+    }
+
+    if (poseTag === 'chopsticks') {
+      // Account for the -22deg build pre-rotation: chopsticks tip sits to the RIGHT (+x) of the right shoulder.
+      // Positive armParam lifts CCW toward the mouth with gentle forward reach while clearing eye_R completely;
+      // negative armParam lowers CW toward the rice bowl.
+      const clampedChop = Math.max(-0.85, Math.min(1.0, clampedParam));
+      const baseRad = 0.125 - (clampedChop >= 0 ? clampedChop * 0.095 : clampedChop * 0.28);
+      const dampNoise = breathRaise * 0.35 * sideSign + physAngle * 0.15;
+      this.fTmpArmBaseAngle = Math.max(0.02, Math.min(0.42, baseRad + dampNoise));
+      const lift = Math.max(0, clampedChop);
+      this.fTmpArmReachX = lift * 30.0;
+      this.fTmpArmReachY = lift * 6.0;
+      this.fTmpArmCuffScale = 0.25;
+      return;
+    }
+
+    let restRaise = 0;
+    let minRaise = -0.34 + outwardLean * 0.5;
+    let maxRaise = 0.54;
+    let physWeight = 0.6;
+    let flexScale = 0.12;
+    let stretchScale = 0.05;
+
+    if (poseTag === 'idle') {
+      // Idle hangs almost straight down (+75deg/+104deg): negative swings bury into tuxedo,
+      // large positive swings extend far horizontally (tightened under outward body roll).
+      minRaise = -0.07;
+      maxRaise = Math.max(0.24, 0.40 - outwardLean * 0.65);
+      physWeight = 0.45;
+      flexScale = 0.08;
+      stretchScale = 0.025;
+    } else if (carrying) {
+      if (poseTag === 'cheer') {
+        restRaise = 0.18;
+        minRaise = Math.min(0.24, 0.11 + outwardLean * 0.45);
+        maxRaise = 0.26;
+      } else {
+        restRaise = 0.06;
+        minRaise = Math.min(0.14, -0.02 + outwardLean * 0.55);
+        maxRaise = 0.20;
+      }
+      physWeight = 0.30;
+      flexScale = 0.06;
+      stretchScale = 0.015;
+    } else if (poseTag === 'cheer') {
+      minRaise = -0.30 + outwardLean * 0.55;
+      maxRaise = 0.42;
+      physWeight = 0.55;
+      flexScale = 0.10;
+      stretchScale = 0.04;
+    } else if (poseTag === 'mini_heart') {
+      restRaise = 0.10;
+      minRaise = Math.min(0.18, 0.0 + outwardLean * 0.55);
+      maxRaise = 0.36;
+      physWeight = 0.4;
+      flexScale = 0.08;
+      stretchScale = 0.02;
+    } else if (poseTag === 'finger_heart') {
+      restRaise = 0.04;
+      minRaise = Math.min(0.12, -0.12 + outwardLean * 0.45);
+      maxRaise = 0.34;
+      physWeight = 0.45;
+      flexScale = 0.08;
+      stretchScale = 0.03;
+    } else if (poseTag === 'thumbsup') {
+      minRaise = -0.30 + outwardLean * 0.5;
+      maxRaise = 0.46;
+      physWeight = 0.55;
+      flexScale = 0.10;
+      stretchScale = 0.04;
+    } else if (poseTag === 'wave') {
+      minRaise = -0.32 + outwardLean * 0.55;
+      maxRaise = 0.54;
+      physWeight = 0.6;
+      flexScale = 0.12;
+      stretchScale = 0.05;
+    }
+
+    const downSpan = Math.max(0, restRaise - minRaise);
+    const upSpan = Math.max(0, maxRaise - restRaise);
+    const targetRaise = restRaise + (clampedParam < 0 ? clampedParam * downSpan : clampedParam * upSpan);
+    const totalRaise = Math.max(minRaise, Math.min(maxRaise, targetRaise + breathRaise + physRaise * physWeight));
+    this.fTmpArmBaseAngle = totalRaise * sideSign;
+    this.fTmpArmFlex = totalRaise * flexScale * sideSign;
+    this.fTmpArmStretch = Math.max(0, totalRaise) * stretchScale;
   }
 
   private applyNeckDeformInPlace(xIn: number, yIn: number): void {
@@ -1618,6 +1804,13 @@ export class Live2DWebGLRenderer {
     this.fBreath = p.ParamBreath;
 
     this.fNeckless = Boolean(manifest.necklessMascot);
+    this.fHasFaceBaseBounds = anchors.hasFaceBaseBounds;
+    this.fFaceBaseX = anchors.faceBaseX;
+    this.fFaceBaseY = anchors.faceBaseY;
+    this.fFaceBaseW = anchors.faceBaseW;
+    this.fFaceBaseH = anchors.faceBaseH;
+    const eyeMidY = (manifest.eyeLCenter[1] + manifest.eyeRCenter[1]) * 0.5;
+    this.fNecklessFaceCenterY = (eyeMidY + manifest.mouthCenter[1]) * 0.5;
     this.fBounceY = Math.max(-1, Math.min(1, p.ParamBodyY ?? 0));
     this.fSquashY = this.fNeckless ? 1 + this.fBounceY * 0.072 : 1;
     this.fSquashX = this.fNeckless ? 1 / Math.sqrt(Math.max(0.85, this.fSquashY)) : 1;
@@ -1632,6 +1825,9 @@ export class Live2DWebGLRenderer {
     let altEyeR = false;
     let altMouth = false;
     this.fArmSpanL = this.fArmSpanR = 180;
+    this.fArmPoseTagL = this.fArmPoseTagR = undefined;
+    this.fArmGripL = this.fArmGripR = undefined;
+    this.fCarryingPropL = this.fCarryingPropR = false;
     this.fFistL = this.fFistR = undefined;
     for (const part of this.parts) {
       if (!part.meta.visible || part.meta.opacity <= 0.01) continue;
@@ -1642,12 +1838,21 @@ export class Live2DWebGLRenderer {
         altMouth = true;
       } else if (this.fNeckless && part.role === PartRole.ARM_LIMB) {
         const span = Math.max(40, part.meta.bounds.w, part.meta.bounds.h);
-        if (part.sideSign >= 0) this.fArmSpanL = span;
-        else this.fArmSpanR = span;
-        if (part.meta.poseTag === 'cheer') {
-          if (part.sideSign >= 0) this.fFistL = part.meta.bounds;
-          else this.fFistR = part.meta.bounds;
+        if (part.sideSign >= 0) {
+          this.fArmSpanL = span;
+          this.fArmPoseTagL = part.meta.poseTag;
+          this.fArmGripL = part.meta.gripAnchor;
+          if (part.meta.poseTag === 'cheer') this.fFistL = part.meta.bounds;
+        } else {
+          this.fArmSpanR = span;
+          this.fArmPoseTagR = part.meta.poseTag;
+          this.fArmGripR = part.meta.gripAnchor;
+          if (part.meta.poseTag === 'cheer') this.fFistR = part.meta.bounds;
         }
+      } else if (this.fNeckless && part.role === PartRole.PROP_HAND) {
+        const isRightProp = part.sideSign < 0 || (part.sideSign === 0 && part.rootX < anchors.headBase0X);
+        if (isRightProp) this.fCarryingPropR = true;
+        else this.fCarryingPropL = true;
       }
     }
     this.fHasAltEyeL = altEyeL;
@@ -2202,11 +2407,19 @@ export class Live2DWebGLRenderer {
           break;
         }
         case PartRole.ARM_BOTH: {
-          // Paired chest gestures (hollow heart, solid heart, onigiri triangle) stay cohesively centered over chest
-          const pulse = 1 + (breath - 0.5) * 0.025 + Math.max(0, this.fBounceY) * 0.03;
+          // Paired chest gestures (hollow heart, solid heart, onigiri triangle) stay cohesively locked to face_base
+          const centerW = Math.max(0, 1 - Math.abs(u - 0.5) * 2);
+          const pulse = 1 + ((breath - 0.5) * 0.02 + Math.max(0, this.fBounceY) * 0.025) * (0.35 + 0.65 * centerW);
           x = rootX + (x - rootX) * pulse;
-          y = rootY + (y - rootY) * pulse - Math.max(0, this.fBounceY) * 4.5;
-          this.evalBodyPointInPlace(x, y, 1.05, true);
+          y = rootY + (y - rootY) * pulse - Math.max(0, this.fBounceY) * 3.0 * centerW;
+          if (this.fNeckless && this.fHasFaceBaseBounds) {
+            const fu = Math.max(0, Math.min(1, (bx0 - this.fFaceBaseX) / this.fFaceBaseW));
+            const fv = Math.max(0, Math.min(1, (by0 - this.fFaceBaseY) / this.fFaceBaseH));
+            evalCubicWarpDeltaInto(fu, fv, this.faceWarpDx, this.faceWarpDy, this.warpOut);
+            x += this.warpOut[0];
+            y += this.warpOut[1];
+          }
+          this.evalBodyPointInPlace(x, y, this.fNeckless ? 1.0 : 1.05, true);
           x = this.tmpX;
           y = this.tmpY;
           break;
@@ -2214,37 +2427,43 @@ export class Live2DWebGLRenderer {
         case PartRole.ARM_LIMB: {
           // All arm sub-parts (arm, puff, cuff, hand) share the exact shoulder pivot & armV!
           const armParam = isLeftArm ? p.ParamArmL : p.ParamArmR;
-          const breathSwing = (breath - 0.5) * 0.048 * (isLeftArm ? -1 : 1);
-          const physicsSwing = p.ParamSkirtSway * 0.058 + bzRad * 0.25;
-
-          let manualSwing: number;
-          if (this.fNeckless) {
-            const poseTag = part.meta.poseTag;
-            if (poseTag === 'mic') {
-              // Anti-collision mic clamping: [-25°, +11°] ([-0.78, +0.34] * 0.56 rad)
-              const clampedMic = Math.max(-0.78, Math.min(0.34, armParam));
-              manualSwing = clampedMic * 0.56 * (isLeftArm ? -1 : 1);
-            } else if (poseTag === 'chopsticks') {
-              const clampedChop = Math.max(-0.5, Math.min(0.45, armParam));
-              manualSwing = clampedChop * 0.52 * (isLeftArm ? -1 : 1);
-            } else {
-              // Full ±55° wide dance arm swing + rubber-hose soft bend & gentle up to +10% high-raise stretch!
-              const reach = Math.min(1, Math.hypot(x - armShX, y - armShY) / Math.max(40, Math.max(b.w, b.h)));
-              const stretch = 1 + Math.max(0, armParam) * 0.1 * reach;
-              x = armShX + (x - armShX) * stretch;
-              y = armShY + (y - armShY) * stretch;
-              const rubberFlex = reach * reach * armParam * 0.16 * (isLeftArm ? -1 : 1);
-              manualSwing = armParam * 0.96 * (isLeftArm ? -1 : 1) + rubberFlex;
-            }
-          } else {
-            manualSwing = armParam * 0.25 * (isLeftArm ? -1 : 1);
-          }
-
           const armV = Math.max(0, Math.min(1, (by0 - armTopY) / armH));
           const cuffWeight = Math.pow(armV, 1.65);
-          x += p.ParamRibbonSway * 9.5 * cuffWeight;
 
-          this.rotate2DInPlace(x, y, armShX, armShY, breathSwing + physicsSwing + manualSwing);
+          let totalSwing: number;
+          if (this.fNeckless) {
+            const carrying = isLeftArm ? this.fCarryingPropL : this.fCarryingPropR;
+            this.evalNecklessArmMotion(
+              isLeftArm,
+              part.meta.poseTag,
+              carrying,
+              armParam,
+              breath,
+              p.ParamSkirtSway,
+              bzRad
+            );
+            const reach = Math.min(1, Math.hypot(x - armShX, y - armShY) / Math.max(40, Math.max(b.w, b.h)));
+            if (this.fTmpArmStretch > 0) {
+              const stretch = 1 + this.fTmpArmStretch * reach;
+              x = armShX + (x - armShX) * stretch;
+              y = armShY + (y - armShY) * stretch;
+            }
+            if (this.fTmpArmReachX !== 0 || this.fTmpArmReachY !== 0) {
+              const fwdReach = Math.max(0, Math.min(1, (x - armShX) / 186.0));
+              x += this.fTmpArmReachX * fwdReach;
+              y += this.fTmpArmReachY * fwdReach;
+            }
+            x += p.ParamRibbonSway * 9.5 * cuffWeight * this.fTmpArmCuffScale;
+            totalSwing = this.fTmpArmBaseAngle + reach * reach * this.fTmpArmFlex;
+          } else {
+            const breathSwing = (breath - 0.5) * 0.048 * (isLeftArm ? -1 : 1);
+            const physicsSwing = p.ParamSkirtSway * 0.058 + bzRad * 0.25;
+            const manualSwing = armParam * 0.25 * (isLeftArm ? -1 : 1);
+            x += p.ParamRibbonSway * 9.5 * cuffWeight;
+            totalSwing = breathSwing + physicsSwing + manualSwing;
+          }
+
+          this.rotate2DInPlace(x, y, armShX, armShY, totalSwing);
           const armLocalX = this.tmpX - armShX;
           const armLocalY = this.tmpY - armShY;
 
@@ -2253,7 +2472,7 @@ export class Live2DWebGLRenderer {
           const liveShY = this.tmpY;
           const shUwRaw = (this.fBodyPivotY - armShY) / this.fUpperSpan;
           const shUw = shUwRaw < 0 ? 0 : shUwRaw > 1.05 ? 1.05 : shUwRaw;
-          const shRollW = 0.32 + 0.68 * shUw;
+          const shRollW = (this.fNeckless ? 0.28 : 0.32) + (this.fNeckless ? 0.72 : 0.68) * shUw;
           const shRoll = bzRad * (this.fNeckless ? 0.62 : 0.52) * (shRollW < 1 ? shRollW : 1);
           this.rotate2DInPlace(armLocalX, armLocalY, 0, 0, shRoll);
           x = liveShX + this.tmpX;
@@ -2385,7 +2604,7 @@ export class Live2DWebGLRenderer {
             y += p.ParamCatEarBounce * 2.4 * edgeFlex - liftPx - breath * 1.2 * (1 - v);
             x += shiftX;
             this.rotate2DInPlace(x, y, hdRootX + shiftX, hdRootY - liftPx, totalTilt);
-            this.applyHeadTransformInPlace(this.tmpX, this.tmpY, 0.45, 0.72, 0.048);
+            this.applyHeadTransformInPlace(this.tmpX, this.tmpY, 0.14, 0.16, 0.02);
             x = this.tmpX;
             y = this.tmpY;
             break;
@@ -2776,44 +2995,76 @@ export class Live2DWebGLRenderer {
           break;
         }
         case PartRole.PROP_HEAD: {
-          // Head-mounted props (e.g. defensive-coding iron basin helmet) follow head tilt & bounce cleanly
-          y -= p.ParamCatEarBounce * 5.2;
+          // Head-mounted props follow head tilt & bounce cleanly; on neckless rigs match eyes (shades) or forehead (headband)
+          y -= p.ParamCatEarBounce * (this.fNeckless ? 2.6 : 5.2);
           this.rotate2DInPlace(x, y, rootX, rootY, p.ParamAhoge * 0.045);
-          this.applyHeadTransformInPlace(this.tmpX, this.tmpY, 0.92, 0.94, 0.06);
+          if (this.fNeckless) {
+            const isShades = part.meta.id.includes('shades') || part.meta.id.includes('glasses');
+            this.applyHeadTransformInPlace(
+              this.tmpX,
+              this.tmpY,
+              isShades ? 0.72 : 0.18,
+              isShades ? 0.68 : 0.20,
+              isShades ? 0.05 : 0.02
+            );
+          } else {
+            this.applyHeadTransformInPlace(this.tmpX, this.tmpY, 0.92, 0.94, 0.06);
+          }
           x = this.tmpX;
           y = this.tmpY;
           break;
         }
         case PartRole.PROP_HAND: {
-          // Held props follow arm sway + breathing bob; on necklessMascot rigs, lock to exact shoulder pivot & ±55° dance swing!
+          // Held props follow arm sway + breathing bob; on necklessMascot rigs, share the exact clamped arm kinematics!
           const isRightHand = part.sideSign < 0 || (part.sideSign === 0 && rootX < this.fHeadBase0X);
           const armSwing = isRightHand ? p.ParamArmR : p.ParamArmL;
           if (this.fNeckless) {
+            const isLeftArm = !isRightHand;
             const pShX = isRightHand
               ? anchors.hasArmR ? anchors.armRRootX : this.fHeadBase0X - 180
               : anchors.hasArmL ? anchors.armLRootX : this.fHeadBase0X + 180;
             const pShY = isRightHand
               ? anchors.hasArmR ? anchors.armRRootY : this.fHeadBase0Y + 50
               : anchors.hasArmL ? anchors.armLRootY : this.fHeadBase0Y + 50;
-            const sideMult = isRightHand ? 1 : -1;
-            const breathSwing = (breath - 0.5) * 0.048 * sideMult;
-            const physicsSwing = p.ParamSkirtSway * 0.058 + bzRad * 0.25;
+            const poseTag = isRightHand ? this.fArmPoseTagR : this.fArmPoseTagL;
+            this.evalNecklessArmMotion(
+              isLeftArm,
+              poseTag,
+              true,
+              armSwing,
+              breath,
+              p.ParamSkirtSway,
+              bzRad
+            );
             // Evaluate the arm bend once at the grip, not at every pixel of
             // a rigid prop. The handle follows the glove and the object keeps
             // its original shape even at the peak of a wave.
             const span = isRightHand ? this.fArmSpanR : this.fArmSpanL;
             const fist = isRightHand ? this.fFistR : this.fFistL;
-            const gripX = fist ? fist.x + fist.w * (isRightHand ? 0.35 : 0.69) : rootX;
-            const gripY = fist ? fist.y + fist.h * 0.28 : rootY;
+            const explicitGrip = (isRightHand ? this.fArmGripR : this.fArmGripL) ?? part.meta.gripAnchor;
+            const gripX = explicitGrip
+              ? explicitGrip[0]
+              : fist
+                ? fist.x + fist.w * (isRightHand ? 0.35 : 0.69)
+                : rootX;
+            const gripY = explicitGrip
+              ? explicitGrip[1]
+              : fist
+                ? fist.y + fist.h * 0.28
+                : rootY;
             const reach = Math.min(1, Math.hypot(gripX - pShX, gripY - pShY) / span);
-            const extension = Math.max(0, armSwing) * 0.1 * reach;
+            const extension = this.fTmpArmStretch * reach;
             const top = isRightHand ? anchors.armRTopY : anchors.armLTopY;
             const h = isRightHand ? anchors.armRH : anchors.armLH;
             const cuff = Math.max(0, Math.min(1, (gripY - top) / Math.max(1, h)));
-            x += gripX - rootX + (gripX - pShX) * extension + p.ParamRibbonSway * 9.5 * Math.pow(cuff, 1.65);
-            y += gripY - rootY + (gripY - pShY) * extension;
-            const manualSwing = armSwing * (0.96 + reach * reach * 0.16) * sideMult;
-            this.rotate2DInPlace(x, y, pShX, pShY, breathSwing + physicsSwing + manualSwing);
+            const fwdReach = (this.fTmpArmReachX !== 0 || this.fTmpArmReachY !== 0)
+              ? Math.max(0, Math.min(1, (gripX - pShX) / 186.0))
+              : 0;
+            x += gripX - rootX + (gripX - pShX) * extension + this.fTmpArmReachX * fwdReach +
+              p.ParamRibbonSway * 9.5 * Math.pow(cuff, 1.65) * this.fTmpArmCuffScale;
+            y += gripY - rootY + (gripY - pShY) * extension + this.fTmpArmReachY * fwdReach;
+            const totalSwing = this.fTmpArmBaseAngle + reach * reach * this.fTmpArmFlex;
+            this.rotate2DInPlace(x, y, pShX, pShY, totalSwing);
             const locX = this.tmpX - pShX;
             const locY = this.tmpY - pShY;
             this.evalBodyPointInPlace(pShX, pShY, 1.0, true);
@@ -2821,7 +3072,7 @@ export class Live2DWebGLRenderer {
             const liveShY = this.tmpY;
             const shUwRaw = (this.fBodyPivotY - pShY) / this.fUpperSpan;
             const shUw = shUwRaw < 0 ? 0 : shUwRaw > 1.05 ? 1.05 : shUwRaw;
-            const shRoll = bzRad * 0.62 * Math.min(1, 0.32 + 0.68 * shUw);
+            const shRoll = bzRad * 0.62 * Math.min(1, 0.28 + 0.72 * shUw);
             this.rotate2DInPlace(locX, locY, 0, 0, shRoll);
             x = liveShX + this.tmpX;
             y = liveShY + this.tmpY;
@@ -2839,8 +3090,34 @@ export class Live2DWebGLRenderer {
           // Floating meme badges & plushie (Server Busy, DeepThink, Blue Whale plushie)
           const bob = Math.sin(timeSec * 2.4 + part.hashPhase * 4.2) * 5.2;
           const drift = Math.cos(timeSec * 1.6 + part.hashPhase * 2.8) * 2.4;
-          const tilt = Math.sin(timeSec * 1.9 + part.hashPhase * 3.5) * 0.042 + (this.fAzRad * 0.25);
+          const tilt = Math.sin(timeSec * 1.9 + part.hashPhase * 3.5) * 0.042 + (this.fAzRad * (this.fNeckless ? 0.14 : 0.25));
           this.rotate2DInPlace(x, y, rootX, rootY, tilt);
+          if (this.fNeckless) {
+            // Rigidly track shared neckless body/head motion so sweat drops & hearts never detach on jump or roll!
+            const locX = this.tmpX - rootX;
+            const locY = this.tmpY - rootY;
+            let warpDx = 0;
+            let warpDy = 0;
+            if (this.fHasFaceBaseBounds) {
+              const fu = Math.max(0, Math.min(1, (rootX - this.fFaceBaseX) / this.fFaceBaseW));
+              const fv = Math.max(0, Math.min(1, (rootY - this.fFaceBaseY) / this.fFaceBaseH));
+              evalCubicWarpDeltaInto(fu, fv, this.faceWarpDx, this.faceWarpDy, this.warpOut);
+              warpDx = this.warpOut[0];
+              warpDy = this.warpOut[1];
+            }
+            const anchorX = rootX + warpDx + drift + this.fAx * 4.0;
+            const anchorY = rootY + warpDy + bob - this.fAy * 3.0;
+            this.evalBodyPointInPlace(anchorX, anchorY, 1.0, true);
+            const liveAx = this.tmpX;
+            const liveAy = this.tmpY;
+            const uwRaw = (this.fBodyPivotY - anchorY) / this.fUpperSpan;
+            const uw = uwRaw < 0 ? 0 : uwRaw > 1.05 ? 1.05 : uwRaw;
+            const rollTheta = this.fBzRad * 0.62 * Math.min(1, 0.28 + 0.72 * uw);
+            this.rotate2DInPlace(locX, locY, 0, 0, rollTheta);
+            x = liveAx + this.tmpX;
+            y = liveAy + this.tmpY;
+            break;
+          }
           x = this.tmpX + drift + this.fAx * 0.26;
           y = this.tmpY + bob + this.fAy * 0.16;
           break;

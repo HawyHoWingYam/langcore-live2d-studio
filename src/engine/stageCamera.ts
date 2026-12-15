@@ -1,4 +1,9 @@
-import { createDefaultTrackingConfig, type ParamValues, type ParamId } from '../types/live2d.ts';
+import {
+  createDefaultTrackingConfig,
+  type DetectorDelegates,
+  type ParamValues,
+  type ParamId,
+} from '../types/live2d.ts';
 import { FullBodyMocapTracker, type FullBodyStepResult } from './fullBodyMocap.ts';
 
 import { ProjectionInference, ParallelProjectionInference } from './projectionInference.ts';
@@ -36,15 +41,28 @@ export class StageObservations {
   private rates = { faceFps: 0, handFps: 0, poseFps: 0 };
   private sampleStart: number;
   private dropped = 0;
+  private delegates: DetectorDelegates = { face: null, hand: null, pose: null };
+  private requestedDelegate: 'GPU' | 'CPU';
   // A hand response can arrive after a newer face result. Never roll back
   // the camera clock or apply an older result for the same detector.
   private accepted = { all: -1, face: -1, hand: -1, pose: -1 };
 
-  constructor(mode: StageMode, now: number, loading = false) {
+  constructor(mode: StageMode, now: number, loading = false, requestedDelegate: 'GPU' | 'CPU' = 'GPU') {
     this.startedAt = now;
     this.sampleStart = now;
     this.mode = mode;
+    this.requestedDelegate = requestedDelegate;
     if (!loading) this.modelsReadyAt = now;
+  }
+
+  setDelegates(next?: Partial<DetectorDelegates>) {
+    if (!next) return;
+    for (const key of ['face', 'hand', 'pose'] as const) {
+      const val = next[key];
+      if (val === 'GPU' || val === 'CPU' || val === null) {
+        this.delegates[key] = val;
+      }
+    }
   }
 
   modelsReady(now: number) {
@@ -148,6 +166,7 @@ export class StageObservations {
     const m = measurements;
     this.checkLatch(now);
     const group = m.detector ?? 'all';
+    if (m.delegates) this.setDelegates(m.delegates);
     if (!Number.isFinite(m.frameAt) || m.frameAt <= this.accepted[group]) return;
     this.accepted[group] = m.frameAt;
     this.dropped += Math.max(0, missed);
@@ -224,6 +243,8 @@ export class StageObservations {
       poseAgeMs: this.age('pose', now), fps: this.fresh('frame', now) ? this.fps : 0,
       ...(this.fresh('frame', now) ? this.rates : { faceFps: 0, poseFps: 0, handFps: 0 }),
       dropped: this.dropped,
+      delegates: { ...this.delegates },
+      requestedDelegate: this.requestedDelegate,
       rearm: [...this.blocked], warning: issues.length ? issues.join(',') : null,
     };
   }
@@ -377,7 +398,8 @@ export class StageCamera {
           if (!current()) { await ready; return; }
           // Other detectors continue on the same stream while an expired
           // worker reloads. Don't start a frame-loss clock with no active slot.
-          this.data = this.inference.acceptingFrames ? new StageObservations(mode, now, true) : null;
+          const reqDel = this.cpuOnly ? 'CPU' : 'GPU';
+          this.data = this.inference.acceptingFrames ? new StageObservations(mode, now, true, reqDel) : null;
           this.startupTimer = setTimeout(() => {
             if (current()) this.fault('camera-start-timeout');
           }, START_TIMEOUT_MS);
@@ -386,10 +408,11 @@ export class StageCamera {
           if (this.startupTimer !== null) clearTimeout(this.startupTimer);
           this.startupTimer = null;
           if (this.data) this.data.modelsReady(performance.now());
-          else this.data = new StageObservations(mode, performance.now());
+          else this.data = new StageObservations(mode, performance.now(), false, reqDel);
         } else {
           if (!this.tracker.resetProjectionMode(cfg.poseMode, !faceOnly)) return this.fault('body-model-unavailable');
-          this.data = new StageObservations(mode, performance.now());
+          this.data = new StageObservations(mode, performance.now(), false, this.cpuOnly ? 'CPU' : 'GPU');
+          this.data.setDelegates(this.tracker.getDelegates());
         }
       } catch {
         if (current()) this.fault('tracking-error');
@@ -446,7 +469,8 @@ export class StageCamera {
       if (this.startupTimer !== null) clearTimeout(this.startupTimer);
       this.startupTimer = null;
       this.pending = null;
-      this.data = new StageObservations(this.mode, performance.now());
+      this.data = new StageObservations(this.mode, performance.now(), false, this.cpuOnly ? 'CPU' : 'GPU');
+      if (!this.inference) this.data.setDelegates(this.tracker.getDelegates());
       this.report('camera-started');
       if (epoch !== this.epoch) return;
       // Decode once per presented video frame. The display's RAF may run

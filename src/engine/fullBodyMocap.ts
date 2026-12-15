@@ -4,7 +4,9 @@ import type {
   PoseLandmarker,
 } from '@mediapipe/tasks-vision';
 import type {
+  DetectorDelegates,
   FaceTrackingConfig,
+  InferenceDelegate,
   ParamId,
   ParamValues,
   TrackingTelemetry,
@@ -74,6 +76,7 @@ export interface FullBodyStepResult {
     face: boolean;
     hands?: ('L' | 'R')[];
     pose?: boolean;
+    delegates?: Partial<DetectorDelegates>;
     params: Partial<ParamValues>;
   };
 }
@@ -97,6 +100,7 @@ export class FullBodyMocapTracker {
   private faceLandmarker: FaceLandmarker | null = null;
   private gestureRecognizer: GestureRecognizer | null = null;
   private poseLandmarker: PoseLandmarker | null = null;
+  private delegates: DetectorDelegates = { face: null, hand: null, pose: null };
 
   private video: HTMLVideoElement | null = null;
   private stream: MediaStream | null = null;
@@ -213,11 +217,13 @@ export class FullBodyMocapTracker {
           numFaces: 1,
         });
       let inst: FaceLandmarker;
+      let faceDelegate: 'GPU' | 'CPU' = options.cpuOnly ? 'CPU' : 'GPU';
       try {
-        inst = await makeFace(options.cpuOnly ? 'CPU' : 'GPU');
+        inst = await makeFace(faceDelegate);
       } catch {
         if (session !== this.sessionSeq) return;
         if (options.cpuOnly) throw new Error('CPU FaceLandmarker unavailable');
+        faceDelegate = 'CPU';
         inst = await makeFace('CPU');
       }
       if (session !== this.sessionSeq) {
@@ -225,6 +231,7 @@ export class FullBodyMocapTracker {
         return;
       }
       this.faceLandmarker = inst;
+      this.delegates.face = faceDelegate;
     }
     if (session !== this.sessionSeq) return;
 
@@ -237,14 +244,20 @@ export class FullBodyMocapTracker {
           numHands: 2,
         });
       let inst: GestureRecognizer | null = null;
+      let handDelegate: InferenceDelegate = options.cpuOnly ? 'CPU' : 'GPU';
       try {
-        inst = await makeGesture(options.cpuOnly ? 'CPU' : 'GPU');
+        inst = await makeGesture(handDelegate);
       } catch {
+        handDelegate = null;
         try {
           if (session !== this.sessionSeq) return;
-          if (!options.cpuOnly) inst = await makeGesture('CPU');
+          if (!options.cpuOnly) {
+            inst = await makeGesture('CPU');
+            handDelegate = 'CPU';
+          }
         } catch {
           inst = null;
+          handDelegate = null;
         }
       }
       if (session !== this.sessionSeq) {
@@ -252,6 +265,7 @@ export class FullBodyMocapTracker {
         return;
       }
       this.gestureRecognizer = inst;
+      this.delegates.hand = inst ? handDelegate : null;
     }
     if (session !== this.sessionSeq) return;
 
@@ -264,14 +278,20 @@ export class FullBodyMocapTracker {
           numPoses: 1,
         });
       let inst: PoseLandmarker | null = null;
+      let poseDelegate: InferenceDelegate = options.cpuOnly ? 'CPU' : 'GPU';
       try {
-        inst = await makePose(options.cpuOnly ? 'CPU' : 'GPU');
+        inst = await makePose(poseDelegate);
       } catch {
+        poseDelegate = null;
         try {
           if (session !== this.sessionSeq) return;
-          if (!options.cpuOnly) inst = await makePose('CPU');
+          if (!options.cpuOnly) {
+            inst = await makePose('CPU');
+            poseDelegate = 'CPU';
+          }
         } catch {
           inst = null;
+          poseDelegate = null;
         }
       }
       if (session !== this.sessionSeq) {
@@ -279,6 +299,7 @@ export class FullBodyMocapTracker {
         return;
       }
       this.poseLandmarker = inst;
+      this.delegates.pose = inst ? poseDelegate : null;
     }
     if (session !== this.sessionSeq) return;
 
@@ -352,6 +373,11 @@ export class FullBodyMocapTracker {
     this.gestureRecognizer = null;
     this.poseLandmarker?.close();
     this.poseLandmarker = null;
+    this.delegates = { face: null, hand: null, pose: null };
+  }
+
+  public getDelegates(): DetectorDelegates {
+    return { ...this.delegates };
   }
 
   public calibrateNeutral(): void {
@@ -443,6 +469,7 @@ export class FullBodyMocapTracker {
           handConfidence: 0,
           poseConfidence: 0,
           degradedLevel: this.degradedLevel,
+          delegates: this.getDelegates(),
         },
       };
     }
@@ -471,6 +498,7 @@ export class FullBodyMocapTracker {
           handConfidence: this.lastHandObs.length > 0 ? 0.9 : 0,
           poseConfidence: this.lastPoseObs?.confidence ?? 0,
           degradedLevel: this.degradedLevel,
+          delegates: this.getDelegates(),
         },
       };
     }
@@ -529,7 +557,13 @@ export class FullBodyMocapTracker {
     const target: Partial<ParamValues> = {};
     const manual = Boolean(options?.manualProjection);
     const measurements: NonNullable<FullBodyStepResult['measurements']> = {
-      frameAt: now, face: hasFace, params: {}, detector: this.detector,
+      frameAt: now,
+      face: hasFace,
+      params: {},
+      detector: this.detector,
+      delegates: this.detector
+        ? { [this.detector]: this.delegates[this.detector] }
+        : this.getDelegates(),
     };
     if (focused) measurements.focused = true;
     let faceCue: FaceCueObservation | null = null;
@@ -916,6 +950,7 @@ export class FullBodyMocapTracker {
         activeGesture: decision?.gesture,
         activeGestureLabel: decision?.gestureLabel,
         degradedLevel: this.degradedLevel,
+        delegates: this.getDelegates(),
       },
     };
   }

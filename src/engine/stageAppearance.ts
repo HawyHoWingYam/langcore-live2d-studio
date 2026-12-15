@@ -11,24 +11,25 @@ export const stagePhysics: PhysicsConfig = {
 };
 export const stageView: RenderOptions = {
   showMeshWireframe: false, showPivots: false, showBounds: false,
-  backgroundStyle: 'transparent', zoom: 1.06, panX: 0, panY: -0.04,
+  backgroundStyle: 'transparent', zoom: 0.96, panX: 0, panY: -0.075,
 };
 
 type Patch = Record<string, boolean>;
 type Range = readonly [number, number, number];
 const free: Range = [0, 1, 1];
 
-// Each hand is painted in a different rest pose. A fist already points up,
-// whereas an open palm still has room to rise. Keep enough space for a prop.
+// Each hand is painted in a different rest pose. The WebGL renderer enforces
+// hard pose-aware inward/outward clamps for all callers; armTravel shapes
+// StageApp's ergonomic curve within those safe bounds.
 export function armTravel(poseTag?: string, carrying = false): Range {
-  if (poseTag === 'mic') return [0, 0.56, 0.32];
-  if (poseTag === 'chopsticks') return [0, 0.32, 0.86];
-  if (carrying) return poseTag === 'cheer' ? [0.15, 0.11, 0.26] : [0.05, 0.17, 0.32];
-  if (poseTag === 'wave') return [0, 0.77, 0.68];
-  if (poseTag === 'mini_heart' || poseTag === 'finger_heart') return [0.07, 0.12, 0.29];
-  if (poseTag === 'thumbsup') return [0, 0.46, 0.46];
-  if (poseTag === 'cheer') return [0, 0.47, 0.55];
-  if (poseTag === 'idle') return [0, 0.12, 0.77];
+  if (poseTag === 'mic') return [0, 0.78, 0.34];
+  if (poseTag === 'chopsticks') return [0, 0.72, 0.92];
+  if (carrying) return poseTag === 'cheer' ? [0.08, 0.72, 0.78] : [0.05, 0.72, 0.80];
+  if (poseTag === 'wave') return [0, 0.85, 0.92];
+  if (poseTag === 'mini_heart' || poseTag === 'finger_heart') return [0.04, 0.75, 0.85];
+  if (poseTag === 'thumbsup') return [0, 0.85, 0.88];
+  if (poseTag === 'cheer') return [0, 0.82, 0.88];
+  if (poseTag === 'idle') return [0, 0.75, 0.86];
   return free;
 }
 
