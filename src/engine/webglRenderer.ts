@@ -1607,7 +1607,7 @@ export class Live2DWebGLRenderer {
         ly = ry;
       }
       const shrinkX = 1 - Math.abs(this.fAx) * perspScale * 0.65;
-      lx = lx * shrinkX + this.fAx * 7.5 * px;
+      lx = lx * shrinkX + this.fAx * 11.5 * px;
       const lxNorm = lx / 180;
       ly += -this.fAy * 5.2 * py - (lxNorm * lxNorm) * this.fAy * 1.4 * px;
       let warpDx = 0;
