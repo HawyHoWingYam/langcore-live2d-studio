@@ -1,6 +1,9 @@
 import { VOWEL_PRESETS } from '../types/live2d.ts';
 import type { Viseme } from './viseme.ts';
 
+// Shared with the host audioFormat.js validator across all segments of a cue.
+export const MAX_CUE_VISEMES = 2048;
+
 export interface StageSegment {
   lang: 'yue' | 'ja' | 'en';
   text: string;
@@ -95,7 +98,7 @@ export function buildStageMouthMarks(text: string, durationMs: number, supplied?
     remaining -= weight;
     if (end <= start) continue;
     if (Array.isArray(span.visemes) && span.visemes.length > 0) {
-      for (const m of span.visemes.slice(0, 1024)) {
+      for (const m of span.visemes) {
         if (
           m &&
           vowels.has(m.viseme) &&
@@ -108,6 +111,7 @@ export function buildStageMouthMarks(text: string, durationMs: number, supplied?
           const clippedEnd = Math.min(end, m.endMs);
           if (clippedEnd > m.startMs) {
             marks.push({ startMs: m.startMs, endMs: clippedEnd, viseme: m.viseme, aligned: true });
+            if (marks.length >= MAX_CUE_VISEMES) return marks;
           }
         }
       }
@@ -116,6 +120,7 @@ export function buildStageMouthMarks(text: string, durationMs: number, supplied?
       for (const unit of units) {
         const ms = unit.weight * scale;
         marks.push({ startMs: start, endMs: start + ms, viseme: unit.viseme });
+        if (marks.length >= MAX_CUE_VISEMES) return marks;
         start += ms;
       }
     }

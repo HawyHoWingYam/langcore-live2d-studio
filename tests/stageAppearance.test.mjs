@@ -5,7 +5,7 @@ import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
-import { StageAppearance, footShadow, stageView } from '../src/engine/stageAppearance.ts';
+import { StageAppearance, footShadow, stagePhysics, stageView } from '../src/engine/stageAppearance.ts';
 import { StagePerformance } from '../src/engine/stagePerformance.ts';
 import { createDefaultParams } from '../src/types/live2d.ts';
 
@@ -125,10 +125,13 @@ test('fifteen synthetic minutes of switching between speech and silence leave no
 // and GPU submissions are stubbed; no GPU, browser, camera or server is needed.
 async function geometry(t) {
   const { outputFiles } = await build({
-    entryPoints: [fileURLToPath(new URL('../src/engine/webglRenderer.ts', import.meta.url))],
+    stdin: {
+      contents: "export { Live2DWebGLRenderer } from './webglRenderer'; export { Live2DPhysicsEngine } from './physics';",
+      resolveDir: fileURLToPath(new URL('../src/engine/', import.meta.url)),
+    },
     bundle: true, platform: 'node', format: 'esm', write: false,
   });
-  const { Live2DWebGLRenderer } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
+  const { Live2DWebGLRenderer, Live2DPhysicsEngine } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
   const previous = globalThis.Image;
   globalThis.Image = class { set src(_) { queueMicrotask(() => this.onload()); } };
   const gl = new Proxy({}, { get: () => () => ({}) });
@@ -147,7 +150,29 @@ async function geometry(t) {
     if (!raw) stage.prepare(frame, 0.75);
     engine.render(frame, stageView);
   };
-  return { draw, stage, engine, data, part: id => engine.partMap.get(id) };
+  const vp = viewportBounds(data);
+  const part = id => engine.partMap.get(id);
+  const checkBounds = (id, context) => {
+    const mesh = part(id);
+    assert.ok(mesh.meta.visible, `${id} hidden at ${context}`);
+    const b = meshBounds(mesh);
+    assert.ok(b.minX >= vp.minX && b.maxX <= vp.maxX && b.minY >= vp.minY && b.maxY <= vp.maxY,
+      `${id} out of viewport at ${context}: ${JSON.stringify(b)}`);
+    return b;
+  };
+  return { draw, stage, engine, data, part, checkBounds, Live2DPhysicsEngine };
+}
+
+function meshBounds(mesh) {
+  const pts = mesh.deformedPositions;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i < pts.length; i += 2) {
+    minX = Math.min(minX, pts[i]);
+    maxX = Math.max(maxX, pts[i]);
+    minY = Math.min(minY, pts[i + 1]);
+    maxY = Math.max(maxY, pts[i + 1]);
+  }
+  return { minX, minY, maxX, maxY };
 }
 
 function viewportBounds(data, view = stageView, aspect = 480 / 640) {
@@ -258,9 +283,8 @@ test('low-energy mouth transitions keep the painted smile and opening on one sha
   }
 });
 
-test('all 12 individual arms, 4 combined-arm variants, and 15 props stay inside viewport with zero face occlusion under dance_groove & mocap extremes', async t => {
-  const { draw, stage, data, part } = await geometry(t);
-  const vp = viewportBounds(data, stageView, 480 / 640);
+test('12 arms and 15 props stay in frame with no rear glove burial, no hand prop feature hits and at most 9/425 edge samples', async t => {
+  const { draw, stage, data, part, checkBounds } = await geometry(t);
   const fbMeta = data.parts.find(p => p.id === 'face_base');
   const fbPng = PNG.sync.read(readFileSync(new URL('../public/characters/onigiri_mc/parts/face_base.png', import.meta.url)));
   const insideFaceBase = (rx, ry) => {
@@ -272,26 +296,18 @@ test('all 12 individual arms, 4 combined-arm variants, and 15 props stay inside 
     rx >= 285 && rx <= 585 && ry >= 385 && ry <= 545;
 
   const allArms = [...data.variantGroups.arm_L.partIds, ...data.variantGroups.arm_R.partIds];
-  const allBoth = [...data.variantGroups.arm_both.partIds];
-  const allProps = props.map(p => p.id);
   assert.equal(allArms.length, 12);
-  assert.equal(allBoth.length, 4);
-  assert.equal(allProps.length, 15);
+  assert.equal(props.length, 15);
+  assert.equal(props.filter(p => p.attach.startsWith('hand_')).length, 11);
 
-  const checkBounds = (id, raw) => {
-    const pts = part(id).deformedPositions;
-    for (let i = 0; i < pts.length; i += 2) {
-      assert.ok(pts[i] >= vp.minX && pts[i] <= vp.maxX, `${id} (${raw ? 'raw' : 'stage'}) X OOB: ${pts[i]} not in [${vp.minX}, ${vp.maxX}]`);
-      assert.ok(pts[i + 1] >= vp.minY && pts[i + 1] <= vp.maxY, `${id} (${raw ? 'raw' : 'stage'}) Y OOB: ${pts[i + 1]} not in [${vp.minY}, ${vp.maxY}]`);
-    }
-  };
-
-  // 1. All 12 individual arms: viewport bounds + zero glove burial behind face_base (StageApp & raw/PetApp)
+  // The microphone and chopsticks are painted in front of the tuxedo.
   for (const armId of allArms) {
     const armMeta = data.parts.find(p => p.id === armId);
     const { pts: armPts } = loadPartSamples(armMeta);
     const glovePts = armPts.filter(p => p.isWhite && p.d > 55);
     const isBackTucked = armMeta.zIndex < fbMeta.zIndex;
+    assert.equal(isBackTucked, !['arm_R', 'arm_R_chopsticks'].includes(armId));
+    assert.ok(glovePts.length > 0, armId);
     stage.show(null);
     stage.show({ [armId]: true });
     for (const raw of [false, true]) {
@@ -299,8 +315,9 @@ test('all 12 individual arms, 4 combined-arm variants, and 15 props stay inside 
         for (const by of [-1, 0, 1]) {
           for (const armVal of [-1, 0, 1]) {
             draw({ ParamBodyAngleZ: bz, ParamBodyY: by, ParamArmL: armVal, ParamArmR: armVal }, { raw });
-            checkBounds(armId, raw);
-            if (isBackTucked && glovePts.length > 0) {
+            const context = `${raw ? 'raw' : 'stage'} bz=${bz},by=${by},arm=${armVal}`;
+            checkBounds(armId, context);
+            if (isBackTucked) {
               const armMesh = part(armId);
               const fbMesh = part('face_base');
               let buried = 0;
@@ -309,8 +326,7 @@ test('all 12 individual arms, 4 combined-arm variants, and 15 props stay inside 
                 const [rx, ry] = invertPointIntoFaceBase(fbMesh, sx, sy);
                 if (insideFaceBase(rx, ry)) buried++;
               }
-              const buriedFrac = buried / glovePts.length;
-              assert.ok(buriedFrac <= 0.05, `${armId} (${raw ? 'raw' : 'stage'}) buried ${(buriedFrac * 100).toFixed(1)}% behind face_base at bz=${bz},by=${by},arm=${armVal}`);
+              assert.equal(buried, 0, `${armId} buried glove samples at ${context}`);
             }
           }
         }
@@ -318,25 +334,19 @@ test('all 12 individual arms, 4 combined-arm variants, and 15 props stay inside 
     }
   }
 
-  // 2. All 4 combined-arm variants: viewport bounds + parity with face_base under body sway/roll/bounce
-  for (const bothId of allBoth) {
-    stage.show(null);
-    stage.show({ [bothId]: true });
-    for (const bz of [-12, 0, 12]) {
-      for (const by of [-1, 0, 1]) {
-        for (const bx of [-15, 0, 15]) {
-          draw({ ParamBodyAngleZ: bz, ParamBodyY: by, ParamBodyAngleX: bx, ParamCheekPuff: 0.9 });
-          checkBounds(bothId, false);
-        }
-      }
-    }
-  }
-
-  // 3. All 15 props: viewport bounds + hand props never occlude face features (eyes/brows/mouth/blush)
+  // At 5 px sample spacing, four hand props touch the right edge of face_base.
+  // Maximum sample counts [stage, raw] out of 588, 425, 411 and 564 respectively.
+  const edgeLimits = {
+    prop_golden_onigiri: [1, 2],
+    prop_cheer_glowstick: [6, 9],
+    prop_feast_rice_chopsticks: [7, 8],
+    prop_hana_onigiri_snack: [2, 3],
+  };
   for (const spec of props) {
     const pid = spec.id;
     const propMeta = data.parts.find(p => p.id === pid);
     const { pts: propPts } = loadPartSamples(propMeta, 5);
+    assert.ok(propPts.length > 0, pid);
     const isHandProp = spec.attach.startsWith('hand_');
     stage.show(null);
     stage.show({ [pid]: true });
@@ -345,7 +355,8 @@ test('all 12 individual arms, 4 combined-arm variants, and 15 props stay inside 
         for (const by of [-1, 0, 1]) {
           for (const armVal of [-1, 0, 1]) {
             draw({ ParamBodyAngleZ: bz, ParamBodyY: by, ParamArmL: armVal, ParamArmR: armVal }, { raw });
-            checkBounds(pid, raw);
+            const context = `${raw ? 'raw' : 'stage'} bz=${bz},by=${by},arm=${armVal}`;
+            checkBounds(pid, context);
             if (isHandProp) {
               const pMesh = part(pid);
               const fbMesh = part('face_base');
@@ -355,15 +366,142 @@ test('all 12 individual arms, 4 combined-arm variants, and 15 props stay inside 
                 const [sx, sy] = sampleMeshUV(pMesh, sp.u, sp.v);
                 const [rx, ry] = invertPointIntoFaceBase(fbMesh, sx, sy);
                 if (insideFaceFeatures(rx, ry)) faceHits++;
-                if (insideFaceBase(rx, ry)) baseHits++;
+                if (insideFaceBase(rx, ry)) {
+                  assert.ok(rx >= 623 && ry >= 471 && ry <= 537, `${pid} contact away from edge at ${context}`);
+                  baseHits++;
+                }
               }
-              assert.equal(faceHits, 0, `${pid} occluded face features (${faceHits} samples) at bz=${bz},by=${by},arm=${armVal}`);
-              assert.ok(baseHits / propPts.length <= 0.05, `${pid} overlapped face_base by ${((baseHits / propPts.length) * 100).toFixed(1)}%`);
+              assert.equal(faceHits, 0, `${pid} occluded face features at ${context}`);
+              const limit = edgeLimits[pid]?.[raw ? 1 : 0] ?? 0;
+              if (limit === 0) assert.equal(baseHits, 0, `${pid} overlapped face_base at ${context}`);
+              else assert.ok(baseHits <= limit, `${pid} hit ${baseHits}/${propPts.length} samples at ${context}, limit ${limit}`);
             }
           }
         }
       }
     }
+  }
+});
+
+function localDrift(face, mesh, u, v, lift = 0) {
+  const b = mesh.meta.bounds;
+  const [x, y] = invertPointIntoFaceBase(face, ...sampleMeshUV(mesh, u, v));
+  return Math.hypot(x - (b.x + u * b.w), y - (b.y + v * b.h - lift));
+}
+
+test('all four paired arms stay in frame and within 2 px of face_base through roll, bounce, yaw and puff', async t => {
+  const { draw, stage, data, part, checkBounds } = await geometry(t);
+  const paired = data.variantGroups.arm_both.partIds;
+  assert.deepEqual([...paired].sort(), ['arm_both_heart', 'arm_both_heart_glow', 'arm_both_heart_hollow', 'arm_both_onigiri']);
+  for (const id of paired) {
+    stage.show(null);
+    stage.show({ [id]: true });
+    // Sample both sleeves and the painted chest, avoiding the hollow centres.
+    const anchors = [
+      [0.2, 0.5], [0.3, 0.5], [0.7, 0.5], [0.8, 0.5],
+      [0.4, 0.25], [0.6, 0.25], [0.5, id === 'arm_both_onigiri' ? 0.625 : 0.25],
+    ];
+    for (const bz of [-12, 0, 12]) {
+      for (const by of [-1, 0, 1]) {
+        for (const bx of [-15, 0, 15]) {
+          for (const breath of [0, 0.5, 1]) {
+            draw({ ParamBodyAngleZ: bz, ParamBodyY: by, ParamBodyAngleX: bx, ParamCheekPuff: 0.9, ParamBreath: breath });
+            const context = `bz=${bz},by=${by},bx=${bx},breath=${breath}`;
+            checkBounds(id, context);
+            for (const [u, v] of anchors) {
+              const drift = localDrift(part('face_base'), part(id), u, v);
+              assert.ok(drift <= 2, `${id} (${u},${v}) drifted ${drift.toFixed(3)} px at ${context}`);
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+// Recorded from the host's server/avatarBridge.js. Studio receives the keys with
+// the cue, so the preset name alone would exercise only the idle animation.
+const danceGroove = [
+  { t: 0.0, params: { ParamBodyAngleZ: 0, ParamBodyY: -0.35, ParamArmL: 0.3, ParamArmR: -0.2, ParamLegL: 0, ParamLegR: 0 } },
+  { t: 0.35, ease: 'easeOut', params: { ParamBodyAngleZ: 9, ParamAngleZ: 8, ParamBodyY: 0.58, ParamArmL: 0.92, ParamArmR: -0.55, ParamLegL: 0.88, ParamLegR: 0.05 } },
+  { t: 0.7, ease: 'easeInOut', params: { ParamBodyAngleZ: 0, ParamAngleZ: 0, ParamBodyY: -0.42, ParamArmL: 0.1, ParamArmR: 0.1, ParamLegL: 0, ParamLegR: 0 } },
+  { t: 1.05, ease: 'easeOut', params: { ParamBodyAngleZ: -9, ParamAngleZ: -8, ParamBodyY: 0.58, ParamArmL: -0.55, ParamArmR: 0.92, ParamLegL: 0.05, ParamLegR: 0.88 } },
+  { t: 1.4, ease: 'easeInOut', params: { ParamBodyAngleZ: 0, ParamAngleZ: 0, ParamBodyY: -0.4, ParamArmL: 0.15, ParamArmR: 0.15, ParamLegL: 0, ParamLegR: 0 } },
+  { t: 1.75, ease: 'easeOut', params: { ParamBodyAngleZ: 7, ParamAngleZ: 7, ParamBodyY: 0.65, ParamArmL: 0.95, ParamArmR: 0.95, ParamLegL: 0.75, ParamLegR: 0.15, ParamHatLift: 0.38 } },
+  { t: 2.25, ease: 'easeOut', params: { ParamBodyAngleZ: 0, ParamAngleZ: 0, ParamBodyY: 0, ParamArmL: 0.08, ParamArmR: 0.08, ParamLegL: 0, ParamLegR: 0, ParamHatLift: 0 } }
+];
+
+test('dance_groove at 60 fps keeps default, paired and prop poses in frame with clear features and locked face and hat', async t => {
+  const { stage, engine, data, part, checkBounds, Live2DPhysicsEngine } = await geometry(t);
+  const dt = 1 / 60;
+  const hat = part('headdress_top_hat');
+  const { bounds: hb, pivot } = hat.meta;
+  const hu = (pivot[0] - hb.x) / hb.w;
+  const hv = (pivot[1] - hb.y) / hb.h;
+  const samples = new Map();
+  const features = ['eye_L_sclera', 'eye_R_sclera', 'brow_L', 'brow_R', 'blush_L', 'blush_R', 'mouth_closed'];
+
+  const poses = [{}, { arm_both_heart: true }, { prop_trophy: true }, { prop_glowstick_L: true, prop_glowstick_R: true }];
+
+  for (const pose of poses) {
+    stage.show(null);
+    stage.show(pose);
+    const selected = Object.keys(pose);
+    const expected = selected.length ? selected : ['arm_L', 'arm_R'];
+    const acting = actor();
+    const physics = new Live2DPhysicsEngine();
+    acting.audio({ seq: 1, cueId: 'dance', status: 'started', silent: true, motionPreset: 'dance_groove', keyframes: danceGroove }, 0);
+    let minRoll = 0, maxRoll = 0, peakLift = 0;
+    for (let i = 0; i <= 150; i++) {
+      const { params, allowAutoBlink, expressionParts } = acting.sample(i * 1000 / 60, dt);
+      const frame = physics.update(dt, params, stagePhysics, allowAutoBlink);
+      stage.prepare(frame, 0.75, expressionParts);
+      engine.render(frame, stageView);
+      minRoll = Math.min(minRoll, frame.ParamBodyAngleZ);
+      maxRoll = Math.max(maxRoll, frame.ParamBodyAngleZ);
+      peakLift = Math.max(peakLift, frame.ParamHatLift);
+
+      const context = `${selected.join('+') || 'default'} frame ${i}`;
+      const bounds = new Map();
+      for (const { id } of data.parts) {
+        if (part(id).meta.visible) bounds.set(id, checkBounds(id, context));
+      }
+      for (const id of [...expected, ...features, 'face_base', 'headdress_top_hat']) {
+        assert.ok(bounds.has(id), `${id} missing at ${context}`);
+      }
+      const face = part('face_base');
+      for (const id of features) {
+        // The eyelid closes around v=0.58, so this anchor is stable through a blink.
+        const drift = localDrift(face, part(id), 0.5, id.startsWith('eye_') ? 0.58 : 0.5);
+        assert.ok(drift <= 1.5, `${id} drifted ${drift} px at ${context}`);
+      }
+      // The hat deliberately pops up on the last beat. Track its pivot after
+      // removing authored lift and physics bounce, leaving any detachment visible.
+      const lift = 68 * frame.ParamHatLift + 14 * Math.max(0, frame.ParamCatEarBounce);
+      const drift = localDrift(face, hat, hu, hv, lift);
+      assert.ok(drift <= 1.5, `hat drifted ${drift} px at ${context}`);
+
+      // The mic and sleeves can sit behind the blush. Confirm draw order there,
+      // and check painted arm samples against the moving eyes, brows and mouth.
+      // Hat and hand props must clear every feature, including both cheeks.
+      for (const id of bounds.keys()) {
+        const arm = id.startsWith('arm_');
+        if (!arm && !id.startsWith('prop_') && id !== 'headdress_top_hat') continue;
+        const mesh = part(id);
+        if (arm) assert.ok(features.every(fid => mesh.meta.zIndex < part(fid).meta.zIndex), `${id} draw order at ${context}`);
+        const boxes = features.filter(fid => !arm || !fid.startsWith('blush_')).map(fid => bounds.get(fid));
+        if (!samples.has(id)) samples.set(id, loadPartSamples(mesh.meta, arm ? 4 : 1).pts);
+        for (const p of samples.get(id)) {
+          const [x, y] = sampleMeshUV(mesh, p.u, p.v);
+          for (const b of boxes) {
+            if (x >= b.minX && x <= b.maxX && y >= b.minY && y <= b.maxY) {
+              assert.fail(`${id} crossed facial features at ${context} (${x}, ${y})`);
+            }
+          }
+        }
+      }
+    }
+    assert.ok(minRoll < -7 && maxRoll > 7 && peakLift > 0.35, 'expected both dance beats and the hat lift');
   }
 });
 
@@ -399,7 +537,7 @@ test('neckless mascot facial features, hat, head props, and floating props stay 
     }
   }
 
-  // Verify headdress_top_hat & arm_both_* stay locked to face_base, and facial parallax stays inside rice silhouette
+  // Verify headdress_top_hat stays locked to face_base, and facial parallax stays inside rice silhouette
   stage.show(null);
   const hatMesh = part('headdress_top_hat');
   const hb = hatMesh.meta.bounds;

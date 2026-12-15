@@ -2409,9 +2409,11 @@ export class Live2DWebGLRenderer {
         case PartRole.ARM_BOTH: {
           // Paired chest gestures (hollow heart, solid heart, onigiri triangle) stay cohesively locked to face_base
           const centerW = Math.max(0, 1 - Math.abs(u - 0.5) * 2);
-          const pulse = 1 + ((breath - 0.5) * 0.02 + Math.max(0, this.fBounceY) * 0.025) * (0.35 + 0.65 * centerW);
+          // Neckless arms already inherit squash and lift from the face transform.
+          const pulseScale = this.fNeckless ? 0.4 : 1;
+          const pulse = 1 + pulseScale * ((breath - 0.5) * 0.02 + Math.max(0, this.fBounceY) * 0.025) * (0.35 + 0.65 * centerW);
           x = rootX + (x - rootX) * pulse;
-          y = rootY + (y - rootY) * pulse - Math.max(0, this.fBounceY) * 3.0 * centerW;
+          y = rootY + (y - rootY) * pulse - Math.max(0, this.fBounceY) * 3.0 * centerW * pulseScale;
           if (this.fNeckless && this.fHasFaceBaseBounds) {
             const fu = Math.max(0, Math.min(1, (bx0 - this.fFaceBaseX) / this.fFaceBaseW));
             const fv = Math.max(0, Math.min(1, (by0 - this.fFaceBaseY) / this.fFaceBaseH));

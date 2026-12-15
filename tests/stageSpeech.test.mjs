@@ -1,9 +1,45 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { speechSegments, buildStageMouthMarks, stageMouth } from '../src/engine/stageSpeech.ts';
+import { MAX_CUE_VISEMES, speechSegments, buildStageMouthMarks, stageMouth } from '../src/engine/stageSpeech.ts';
 import { StageObservations } from '../src/engine/stageCamera.ts';
 import { FullBodyMocapTracker } from '../src/engine/fullBodyMocap.ts';
 import { createDefaultTrackingConfig } from '../src/types/live2d.ts';
+
+function alignedSegment(startMs, count) {
+  const visemes = Array.from({ length: count }, (_, i) => ({
+    startMs: startMs + i * 10, endMs: startMs + (i + 1) * 10, viseme: i % 2 ? 'I' : 'A',
+  }));
+  return { lang: 'yue', text: '你好', startMs, endMs: startMs + count * 10, visemes };
+}
+
+test('a single Cantonese segment preserves all 1,025 aligned visemes', () => {
+  const segment = alignedSegment(0, 1025);
+  const marks = buildStageMouthMarks('', segment.endMs, [segment]);
+  assert.deepEqual(marks, segment.visemes.map(m => ({ ...m, aligned: true })));
+});
+
+test('a single oversized segment stops at the host limit of 2,048 visemes', () => {
+  assert.equal(MAX_CUE_VISEMES, 2048);
+  const segment = alignedSegment(0, 2049);
+  const marks = buildStageMouthMarks('', segment.endMs, [segment]);
+  assert.equal(marks.length, 2048);
+  assert.deepEqual(marks.at(-1), { ...segment.visemes[2047], aligned: true });
+});
+
+test('multiple segments share one 2,048-mark budget across language changes', () => {
+  const first = alignedSegment(0, 1200);
+  const second = { ...alignedSegment(first.endMs, 900), lang: 'ja', text: 'はい' };
+  const marks = buildStageMouthMarks('', second.endMs, [first, second]);
+  assert.equal(marks.length, 2048);
+  assert.deepEqual(marks.at(-1), { ...second.visemes[847], aligned: true });
+});
+
+test('approximate syllables use only the cue budget left by aligned marks', () => {
+  const first = alignedSegment(0, 2047);
+  const marks = buildStageMouthMarks('', first.endMs + 200, [first, { lang: 'ja', text: 'あい' }]);
+  assert.equal(marks.length, 2048);
+  assert.equal(marks.at(-1).viseme, 'A');
+});
 
 test('blank-text winner-name segments with aligned visemes pass through speechSegments and buildStageMouthMarks', () => {
   const supplied = [
