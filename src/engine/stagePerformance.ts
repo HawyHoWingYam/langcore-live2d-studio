@@ -195,6 +195,7 @@ export class StagePerformance {
   private style = styles.lively;
   private expression = '';
   private expressionAt = 0;
+  private necklessFollow = false;
   private phraseEnergy = 0;
   private gaze = { x: 0, y: 0 };
   private settled = createDefaultParams();
@@ -205,6 +206,10 @@ export class StagePerformance {
   constructor(report: EventSink, showParts: (parts: Record<string, boolean> | null) => void) {
     this.report = report;
     this.showParts = showParts;
+  }
+
+  setNecklessFollow(enabled: boolean) {
+    this.necklessFollow = Boolean(enabled);
   }
 
   look(x: number, y: number) {
@@ -386,6 +391,14 @@ export class StagePerformance {
       out.ParamBodyAngleZ = -x * 3.5 + sway * cadence;
       out.ParamBodyAngleY = (listen ? 1.5 : !naming && this.emotion === 'tense' ? 3 : 0) * cadence;
       out.ParamBodyY = energy * lively.bounce;
+      // Keep name delivery and authored body motion in control of their beats.
+      if (camera && this.mode === 'face' && this.necklessFollow && held &&
+          !naming && !this.gesture && !cue?.motion.id && !cue?.motion.sample) {
+        const tilt = clamp((held.ParamAngleZ ?? 0) * 0.28, -7, 7);
+        out.ParamBodyAngleZ = clamp(out.ParamBodyAngleZ + tilt, -10, 10);
+        const nod = clamp((held.ParamAngleY ?? 0) * 0.015, -0.35, 0.35);
+        out.ParamBodyY = clamp(out.ParamBodyY + nod, -1, 1);
+      }
       out.ParamArmL = 0.05 + energy * 0.22 + sway * cadence * 0.05;
       out.ParamArmR = 0.1 + energy * 0.04;
     }

@@ -7,6 +7,8 @@ import { Live2DWebGLRenderer } from './engine/webglRenderer';
 import { StageCamera } from './engine/stageCamera';
 import { StagePerformance, usesCamera } from './engine/stagePerformance';
 
+const STAGE_PROTOCOL = 2;
+
 function localParentOrigin() {
   if (window.parent === window) return null;
   try {
@@ -61,7 +63,7 @@ export default function StageApp() {
 
     function send(type: string, data: Record<string, unknown> = {}) {
       if (!disposed && origin) window.parent.postMessage({
-        type, role, protocol: 2, characterId, externalAudio: true, ...data, stageInstance,
+        type, role, protocol: STAGE_PROTOCOL, characterId, externalAudio: true, ...data, stageInstance,
       }, origin);
     }
 
@@ -101,7 +103,12 @@ export default function StageApp() {
     const camera = new StageCamera(video, (status, detail, tracking) => {
       send('AVATAR_STAGE_STATUS', { status, seq: acting.configSeq, mode: acting.mode, detail, tracking });
       if (status === 'camera-started' || status === 'camera-stopped') void cameraDevices();
-    }, params.get('inference') === 'cpu');
+    }, params.get('inference') === 'cpu', undefined, frame => {
+      if (!origin || disposed || !authorized || !ready || role !== 'stage_primary') return;
+      window.parent.postMessage({
+        type: 'AVATAR_STAGE_CAMERA_PREVIEW', protocol: STAGE_PROTOCOL, characterId, stageInstance, ...frame,
+      }, origin, [frame.bytes]);
+    });
 
     function disconnect() {
       clearTimeout(reconnectTimer);
@@ -150,6 +157,7 @@ export default function StageApp() {
     }
 
     function revoke(status: string, detail?: string) {
+      camera.setPreview(false);
       ready = false;
       authorized = false;
       generation++;
@@ -224,6 +232,7 @@ export default function StageApp() {
         if (expired()) return;
         await renderer.loadRig(data, pack.render);
         if (expired()) return;
+        acting.setNecklessFollow(Boolean(data.necklessMascot));
         appearance.load(data);
         physics.reset();
         render(performance.now());
@@ -256,6 +265,11 @@ export default function StageApp() {
       switch (data.type) {
         case 'AVATAR_STAGE_PING': announceReady(); break;
         case 'AVATAR_STAGE_DEVICES': void cameraDevices(); break;
+        case 'AVATAR_STAGE_PREVIEW':
+          if (authorized && ready && role === 'stage_primary' && data.stageInstance === stageInstance) {
+            camera.setPreview(Boolean(data.enabled), typeof data.token === 'string' ? data.token : '');
+          }
+          break;
         case 'AVATAR_STAGE_PRELOAD':
           if (authorized && ready && role === 'stage_primary' && !usesCamera(acting.mode) &&
               Number.isSafeInteger(data.request) && data.request > 0) {
@@ -283,6 +297,7 @@ export default function StageApp() {
           if (ready && authorized && role === 'stage_primary') acting.audio(data, performance.now());
           break;
         case 'AVATAR_STAGE_STOP':
+          if (data.stopCamera === true || data.panic === true || data.seq === undefined) camera.setPreview(false);
           if (acting.stop(data.seq)) {
             if (data.stopCamera === true) camera.stop();
             send('AVATAR_STAGE_STATUS', { status: 'stopped', seq: data.seq, mode: acting.mode });
@@ -302,6 +317,7 @@ export default function StageApp() {
       if (paused) camera.sample();
     }, 100);
     function leaving() {
+      camera.setPreview(false);
       if (authorized) send('AVATAR_STAGE_NOT_READY', { status: 'unloading' });
     }
     window.addEventListener('pagehide', leaving);

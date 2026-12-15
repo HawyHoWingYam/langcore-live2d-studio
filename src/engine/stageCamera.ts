@@ -8,6 +8,7 @@ import { FullBodyMocapTracker, type FullBodyStepResult } from './fullBodyMocap.t
 
 import { ProjectionInference, ParallelProjectionInference } from './projectionInference.ts';
 import { usesCamera, type StageMode } from './stagePerformance.ts';
+import { StageCameraPreview, type PreviewFramePayload } from './stageCameraPreview.ts';
 
 const STALE_MS = 250;
 const REARM_MS = 1500;
@@ -263,6 +264,7 @@ export type CameraReport = (status: string, detail?: string, tracking?: ReturnTy
 // The caller must supply an explicit user command. Unlike Studio's local
 // preview, no persisted state or camera reconnect may initiate capture.
 export class StageCamera {
+  private preview: StageCameraPreview;
   private tracker = new FullBodyMocapTracker();
   private inference: ProjectionInference | ParallelProjectionInference | null = null;
   private cfg = createDefaultTrackingConfig();
@@ -281,7 +283,12 @@ export class StageCamera {
   private nextVideoFrame: number | null = null;
   private removeEnded: (() => void) | null = null;
 
-  constructor(video: HTMLVideoElement, report: CameraReport, cpuOnly = false, parallel = cpuOnly) {
+  constructor(video: HTMLVideoElement, report: CameraReport, cpuOnly = false, parallel = cpuOnly,
+    onPreview?: (frame: PreviewFramePayload) => void) {
+    this.preview = new StageCameraPreview({
+      minIntervalMs: 1000 / 6,
+      onFrame: frame => onPreview?.(frame),
+    });
     this.video = video;
     this.report = report;
     this.cpuOnly = cpuOnly;
@@ -319,7 +326,12 @@ export class StageCamera {
     }
   }
 
+  setPreview(enabled: boolean, token = '') {
+    this.preview.configure(enabled, token);
+  }
+
   stop(retain = false) {
+    this.preview.stop();
     this.epoch++;
     this.removeEnded?.();
     this.removeEnded = null;
@@ -341,6 +353,7 @@ export class StageCamera {
   }
 
   private fault(reason: string) {
+    this.preview.stop();
     if (reason === 'camera-start-timeout' || reason === 'tracking-error') this.inference?.dispose();
     this.stop(true);
     this.faulted = true;
@@ -496,6 +509,11 @@ export class StageCamera {
 
   private measure(missed: number) {
     if (this.data && this.tracker.isRunning()) {
+      if (this.preview.isActive()) {
+        void this.preview.capture(this.video, {
+          mode: this.mode, active: true, ...this.data.status(performance.now()),
+        }, this.cfg.mirror !== false);
+      }
       try {
         if (this.inference) {
           this.inference.process(this.video, missed);
@@ -516,6 +534,7 @@ export class StageCamera {
   }
 
   dispose() {
+    this.preview.stop();
     this.stop();
     this.inference?.dispose();
     this.tracker.dispose();

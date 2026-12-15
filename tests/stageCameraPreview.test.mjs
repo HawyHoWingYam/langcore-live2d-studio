@@ -1,0 +1,204 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { StageCameraPreview } from '../src/engine/stageCameraPreview.ts';
+import { StageCamera } from '../src/engine/stageCamera.ts';
+
+const video = { videoWidth: 640, videoHeight: 480 };
+const tracking = { mode: 'face', active: true };
+const bytes = new ArrayBuffer(4);
+const blob = { arrayBuffer: async () => bytes };
+
+function sampler(options = {}) {
+  let now = 0;
+  const frames = [], stops = [], calls = [];
+  const timers = new Map();
+  const ctx = {
+    setTransform: (...args) => calls.push(['transform', ...args]),
+    fillRect(...args) { calls.push(['fill', this.fillStyle, ...args]); },
+    drawImage: (...args) => calls.push(['draw', ...args]),
+  };
+  const canvas = {
+    getContext: () => ctx,
+    async convertToBlob(config) {
+      calls.push(['encode', config]);
+      return blob;
+    },
+  };
+  const preview = new StageCameraPreview({
+    now: () => now,
+    setTimeout(fn, ms) { timers.set(fn, now + ms); return fn; },
+    clearTimeout: fn => timers.delete(fn),
+    createCanvas(w, h) { calls.push(['canvas', w, h]); return canvas; },
+    onFrame: frame => frames.push(frame),
+    onStop: reason => stops.push(reason),
+    ...options,
+  });
+  function advance(ms, flush = true) {
+    now += ms;
+    if (flush) for (const [fn, at] of timers) if (now >= at) fn();
+  }
+  return { preview, frames, stops, calls, canvas, advance, timers };
+}
+
+test('preview defaults off and never allocates a canvas for invalid video dimensions', async () => {
+  const { preview, calls, frames } = sampler();
+  await preview.capture(video, tracking);
+  assert.equal(preview.isActive(), false);
+  preview.configure(true, 'desk');
+  for (const source of [{}, { ...video, videoWidth: 0 }, { ...video, videoHeight: -1 }])
+    await preview.capture(source, tracking);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(frames, []);
+});
+
+test('preview letterboxes and mirrors the source, returning JPEG bytes at the requested cadence', async () => {
+  const { preview, calls, frames, advance } = sampler();
+  preview.configure(true, 'desk');
+  await preview.capture(video, tracking);
+  assert.deepEqual(calls, [
+    ['canvas', 320, 180],
+    ['transform', -1, 0, 0, 1, 320, 0],
+    ['fill', 'black', 0, 0, 320, 180],
+    ['draw', video, 40, 0, 240, 180],
+    ['encode', { type: 'image/jpeg', quality: 0.6 }],
+  ]);
+  assert.deepEqual(frames, [{ token: 'desk', width: 320, height: 180, mime: 'image/jpeg', bytes, at: 0, tracking }]);
+  advance(165);
+  await preview.capture(video, tracking);
+  assert.equal(calls.length, 5);
+  advance(1);
+  await preview.capture(video, tracking, false);
+  assert.deepEqual(calls[5], ['transform', 1, 0, 0, 1, 0, 0]);
+  assert.deepEqual(frames.map(f => f.at), [0, 166]);
+});
+
+test('preview drops frames while encoding and allows a same-token heartbeat', async () => {
+  const { preview, canvas, frames, advance, calls } = sampler();
+  const pending = Promise.withResolvers();
+  canvas.convertToBlob = () => pending.promise;
+  preview.configure(true, 'desk');
+  const capture = preview.capture(video, tracking);
+  advance(500);
+  preview.configure(true, 'desk');
+  await preview.capture(video, tracking);
+  assert.equal(calls.filter(([op]) => op === 'draw').length, 1);
+  pending.resolve(blob);
+  await capture;
+  assert.equal(frames.length, 1);
+  await preview.capture(video, tracking);
+  assert.equal(frames.length, 2);
+});
+
+test('a heartbeat renews the 2500 ms deadline and expiry stops exactly once', () => {
+  const { preview, advance, stops, timers } = sampler();
+  preview.configure(true, 'desk');
+  advance(2000);
+  preview.configure(true, 'desk');
+  advance(2499);
+  assert.equal(preview.isActive(), true);
+  advance(1);
+  assert.deepEqual(stops, ['expired']);
+  assert.equal(preview.isActive(), false);
+  assert.equal(timers.size, 0);
+  preview.stop();
+  assert.deepEqual(stops, ['expired']);
+});
+
+test('disable, stop, expiry and token rotation invalidate even a pending byte conversion', async () => {
+  for (const reason of ['disable', 'stop', 'expired', 'delayed timer', 'rotate']) {
+    const { preview, canvas, frames, advance, timers } = sampler();
+    const pending = Promise.withResolvers();
+    canvas.convertToBlob = async () => ({ arrayBuffer: () => pending.promise });
+    preview.configure(true, 'desk');
+    const capture = preview.capture(video, tracking);
+    await Promise.resolve();
+    if (reason === 'disable') preview.configure(false);
+    if (reason === 'stop') preview.stop();
+    if (reason === 'expired') advance(2500);
+    if (reason === 'delayed timer') advance(2501, false);
+    if (reason === 'rotate') preview.configure(true, 'other');
+    if (reason !== 'rotate' && reason !== 'delayed timer') {
+      assert.equal(preview.isActive(), false);
+      assert.equal(timers.size, 0);
+    }
+    if (reason !== 'delayed timer') preview.configure(true, 'desk');
+    pending.resolve(bytes);
+    await capture;
+    assert.deepEqual(frames, [], reason);
+  }
+});
+
+test('invalid preview tokens revoke an active lease', async () => {
+  const { preview, calls } = sampler();
+  for (const invalid of ['', 'x'.repeat(129), 123, null]) {
+    preview.configure(true, 'x'.repeat(128));
+    assert.equal(preview.isActive(), true);
+    preview.configure(true, invalid);
+    assert.equal(preview.isActive(), false);
+    await preview.capture(video, tracking);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('encoding failure stops only the sampler and releases the pending slot', async () => {
+  const { preview, canvas, stops, frames, advance } = sampler();
+  preview.configure(true, 'desk');
+  canvas.convertToBlob = async () => { throw new Error('encode'); };
+  await preview.capture(video, tracking);
+  assert.deepEqual(stops, ['unavailable']);
+  advance(200);
+  preview.configure(true, 'new');
+  canvas.convertToBlob = async () => blob;
+  await preview.capture(video, tracking);
+  assert.equal(frames.length, 1);
+});
+
+test('StageCamera reuses its tracker video and cancels preview on stop, fault and disposal', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const source = { ...video, srcObject: { getVideoTracks: () => [{ addEventListener() {} }] } };
+  const frames = [], reports = [], draws = [];
+  const camera = new StageCamera(source, (...args) => reports.push(args), false, false, f => frames.push(f));
+  const original = globalThis.OffscreenCanvas;
+  t.after(() => {
+    camera.dispose();
+    if (original) globalThis.OffscreenCanvas = original;
+    else delete globalThis.OffscreenCanvas;
+  });
+  globalThis.OffscreenCanvas = class {
+    getContext() { return this; }
+    setTransform() {}
+    fillRect() {}
+    drawImage(input) { draws.push(input); }
+    async convertToBlob() { return blob; }
+  };
+  let opens = 0;
+  camera.tracker.start = async () => {
+    opens++;
+    camera.tracker.running = true;
+  };
+  camera.tracker.step = () => ({});
+  await camera.configure('face', { startCamera: true });
+  camera.sample();
+  assert.deepEqual(draws, []);
+  camera.setPreview(true, 'desk');
+  for (now = 0; now < 1000; now++) {
+    camera.sample();
+    await Promise.resolve();
+  }
+  assert.equal(opens, 1);
+  assert.equal(draws.length, 6);
+  assert.ok(draws.every(input => input === source));
+  assert.equal(frames.length, 6);
+  assert.equal(frames[0].tracking.mode, 'face');
+  assert.equal(frames[0].tracking.active, true);
+  camera.stop();
+  assert.equal(camera.preview.isActive(), false);
+  camera.setPreview(true, 'desk');
+  camera.fault('camera-ended');
+  assert.equal(camera.preview.isActive(), false);
+  camera.setPreview(true, 'desk');
+  camera.dispose();
+  assert.equal(camera.preview.isActive(), false);
+  assert.doesNotMatch(JSON.stringify(reports), /"bytes"|"token"/);
+});

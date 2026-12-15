@@ -389,6 +389,74 @@ function localDrift(face, mesh, u, v, lift = 0) {
   return Math.hypot(x - (b.x + u * b.w), y - (b.y + v * b.h - lift));
 }
 
+test('neckless follow preserves pose tracking, scripted gestures and name delivery', () => {
+  const held = { ParamAngleZ: 15, ParamAngleY: -15, ParamMouthOpenY: 1 };
+  for (const [mode, gesture, cue] of [
+    ['upper'], ['full'], ['face', 'name_nod'], ['face', 'anticipation'],
+    ['face', undefined, { nameReading: true }],
+    ['face', undefined, { keyframes: [{ t: 0.25, params: { ParamBodyY: 0.5 } }] }],
+  ]) {
+    const standard = actor(), follow = actor();
+    follow.setNecklessFollow(true);
+    for (const a of [standard, follow]) {
+      a.configure({ seq: 1, mode, motionPreset: gesture }, 0);
+      if (cue) a.audio({ ...cue, seq: 2, cueId: 'voice', status: 'started', level: 0.6 }, 0);
+    }
+    for (let t = 0; t <= 500; t += 20) {
+      assert.deepEqual(follow.sample(t, 0.02, held), standard.sample(t, 0.02, held));
+    }
+  }
+});
+
+test('neckless face tracking carries roll and pitch through the whole mascot without detaching face or hat', async t => {
+  const { stage, data, part, draw, checkBounds } = await geometry(t);
+  stage.track(true, false);
+  const follow = actor(), standard = actor(), neutral = actor();
+  for (const a of [follow, standard, neutral]) a.configure({ seq: 1, mode: 'face' }, 0);
+  follow.setNecklessFollow(data.necklessMascot);
+  standard.setNecklessFollow(false);
+  const hat = part('headdress_top_hat');
+  const { bounds: b, pivot } = hat.meta;
+  const anchors = [
+    ['eye_L_sclera', 0.5, 0.58], ['eye_R_sclera', 0.5, 0.58],
+    ['brow_L', 0.5, 0.5], ['brow_R', 0.5, 0.5], ['mouth_closed', 0.5, 0.5],
+    ['headdress_top_hat', (pivot[0] - b.x) / b.w, (pivot[1] - b.y) / b.h],
+  ];
+  // Compare the same tracked head pose in face_base coordinates so the
+  // renderer's intentional local parallax is preserved in both samples.
+  const positions = params => {
+    draw(params);
+    return anchors.map(([id, u, v]) =>
+      invertPointIntoFaceBase(part('face_base'), ...sampleMeshUV(part(id), u, v)));
+  };
+  let tick = 0;
+  for (const roll of [-15, 15]) for (const pitch of [-15, 15]) {
+    const held = { ParamAngleZ: roll, ParamAngleY: pitch };
+    for (let i = 0; i < 60; i++) {
+      const now = ++tick * 1000 / 60;
+      const base = standard.sample(now, 1 / 60, held).params;
+      const idle = neutral.sample(now, 1 / 60, {}).params;
+      const pose = follow.sample(now, 1 / 60, held).params;
+      assert.equal(base.ParamBodyAngleZ, idle.ParamBodyAngleZ);
+      assert.equal(base.ParamBodyY, idle.ParamBodyY);
+      assert.equal(pose.ParamBodyAngleX, base.ParamBodyAngleX);
+      assert.equal(pose.ParamMouthOpenY, base.ParamMouthOpenY);
+      if (i === 59) {
+        assert.ok(Math.abs(pose.ParamBodyAngleZ - base.ParamBodyAngleZ - roll * 0.28) < 0.01);
+        assert.ok(Math.abs(pose.ParamBodyY - base.ParamBodyY - pitch * 0.015) < 0.001);
+      }
+      const before = positions(base);
+      const after = positions(pose);
+      const context = `roll ${roll}, pitch ${pitch}, frame ${i}`;
+      for (const { id } of data.parts) if (part(id).meta.visible) checkBounds(id, context);
+      after.forEach(([x, y], j) => {
+        const drift = Math.hypot(x - before[j][0], y - before[j][1]);
+        assert.ok(drift <= 1.5, `${anchors[j][0]} drifted ${drift} px at ${context}`);
+      });
+    }
+  }
+});
+
 test('all four paired arms stay in frame and within 2 px of face_base through roll, bounce, yaw and puff', async t => {
   const { draw, stage, data, part, checkBounds } = await geometry(t);
   const paired = data.variantGroups.arm_both.partIds;
