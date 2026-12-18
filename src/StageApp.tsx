@@ -6,21 +6,20 @@ import { Live2DPhysicsEngine } from './engine/physics';
 import { Live2DWebGLRenderer } from './engine/webglRenderer';
 import { StageCamera } from './engine/stageCamera';
 import { StagePerformance, usesCamera } from './engine/stagePerformance';
+import { resolveLocalParentOrigin } from './engine/stageOrigin';
+import { StageRegistrationController } from './engine/stageRegistration';
 
 const STAGE_PROTOCOL = 2;
 
 function localParentOrigin() {
   if (window.parent === window) return null;
-  try {
-    // A reload initiated by the child can set document.referrer to
-    // Studio's own URL. Prefer the browser's direct ancestor when exposed.
-    const host = window.location.ancestorOrigins?.[0] || document.referrer;
-    if (!host) return null;
-    const parent = new URL(host);
-    if (['127.0.0.1', 'localhost', '[::1]'].includes(parent.hostname) &&
-        ['http:', 'https:'].includes(parent.protocol)) return parent.origin;
-  } catch { /* Unidentified parents may display a silent preview only. */ }
-  return null;
+  return resolveLocalParentOrigin({
+    parentUrl: window.location.ancestorOrigins?.[0] || document.referrer,
+    selfOrigin: window.location.origin,
+    isDev: Boolean(import.meta.env.DEV),
+    allowedOrigins: import.meta.env.VITE_STAGE_ALLOWED_ORIGINS || import.meta.env.VITE_STAGE_PARENT_ORIGIN || '',
+    allowedPorts: import.meta.env.VITE_STAGE_ALLOWED_PORTS || import.meta.env.VITE_STAGE_PARENT_PORT || '',
+  });
 }
 
 // A performance has one command source. No tray, Pet state sync, Studio demo,
@@ -54,9 +53,6 @@ export default function StageApp() {
     let aborter: AbortController | null = null;
     let raf = 0;
     let lastTime = 0;
-    let socket: WebSocket | null = null;
-    let reconnectTimer = 0;
-    let connectAttempts = 0;
     let frameStats: number[] = [];
     let drawTimes: number[] = [];
     let statsStarted = 0;
@@ -110,44 +106,25 @@ export default function StageApp() {
       }, origin, [frame.bytes]);
     });
 
-    function disconnect() {
-      clearTimeout(reconnectTimer);
-      const prev = socket;
-      socket = null;
-      prev?.close();
-    }
-
-    // Status registration only. Neither audio nor controls come over this socket.
-    function register() {
-      if (!import.meta.env.DEV || role !== 'stage_primary' || !pack || !ready || disposed || socket) return;
-      const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(scheme + '//' + location.host + '/ws/agent-driver?role=stage_primary');
-      socket = ws;
-      ws.onopen = () => {
-        if (ws !== socket || disposed) return;
-        ws.send(JSON.stringify({ type: 'hello', capabilities: {
-          role, characterId: pack.id, availableCharacters: [pack.id], canRecord: false,
-          expressions: [], props: pack.props.map((p) => ({ id: p.id, label: p.label.en, visible: appearance.parts[p.id]?.visible })),
-        } }));
-      };
-      ws.onmessage = (e) => {
-        if (ws !== socket || disposed) return;
-        const data = JSON.parse(e.data);
-        if (data.type === 'welcome' || data.type === 'role:primary') {
-          if (!data.primary) revoke('error', 'duplicate-primary');
-          else {
-            connectAttempts = 0;
-            admit();
-          }
-        }
-      };
-      ws.onclose = () => {
-        if (ws !== socket || disposed) return;
-        socket = null;
-        if (ready && ++connectAttempts <= 3) reconnectTimer = window.setTimeout(register, 1000 * connectAttempts);
-        else if (!authorized) revoke('error', 'registration-failed');
-      };
-    }
+    const registration = new StageRegistrationController({
+      createSocket: () => {
+        const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        return new WebSocket(scheme + '//' + location.host + '/ws/agent-driver?role=stage_primary');
+      },
+      setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimeout: id => window.clearTimeout(id),
+      isReady: () => ready && !disposed && !!pack,
+      isAuthorized: () => authorized,
+      getHelloPayload: () => ({ type: 'hello', capabilities: {
+        role, characterId: pack!.id, availableCharacters: [pack!.id], canRecord: false,
+        expressions: [], props: pack!.props.map(p => ({ id: p.id, label: p.label.en, visible: appearance.parts[p.id]?.visible })),
+      } }),
+      onAdmit: admit,
+      onRevoke: revoke,
+      onReconnecting: attempt => send('AVATAR_STAGE_STATUS', {
+        status: 'registration-reconnecting', seq: acting.configSeq, mode: acting.mode, detail: 'attempt-' + attempt,
+      }),
+    });
 
     function cancelFrame() {
       if (raf) cancelAnimationFrame(raf);
@@ -162,7 +139,7 @@ export default function StageApp() {
       authorized = false;
       generation++;
       aborter?.abort();
-      disconnect();
+      registration.disconnect();
       cancelFrame();
       acting.stop(undefined, status === 'context-lost');
       camera.stop();
@@ -211,6 +188,7 @@ export default function StageApp() {
     }
 
     async function load() {
+      registration.reset();
       if (disposed || lost) return;
       const id = ++generation;
       ready = false;
@@ -238,7 +216,7 @@ export default function StageApp() {
         render(performance.now());
         if (!renderer.hasVisibleFrame()) throw new Error('empty-frame');
         ready = true;
-        if (import.meta.env.DEV && role === 'stage_primary') register();
+        if (import.meta.env.DEV && role === 'stage_primary') registration.connect();
         else admit();
       } catch {
         if (!expired()) revoke('error', pack ? 'rig-load-failed' : 'unknown-character');
@@ -335,7 +313,7 @@ export default function StageApp() {
       canvas.removeEventListener('webglcontextlost', onLost);
       canvas.removeEventListener('webglcontextrestored', onRestored);
       cancelFrame();
-      disconnect();
+      registration.disconnect();
       camera.dispose();
       renderer?.dispose();
     };

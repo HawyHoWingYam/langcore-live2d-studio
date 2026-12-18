@@ -69,6 +69,7 @@ export interface FullBodyStepResult {
   decision: GestureDecision | null;
   /** Only fresh measurements, never cached values. Used by manually controlled projections. */
   measurements?: {
+    recalibrateRequired?: boolean;
     detector?: ProjectionDetector;
     headRegion?: HeadRegion;
     focused?: boolean;
@@ -85,6 +86,15 @@ const neutralPose = {
   yaw: 0, pitch: 0, roll: 0, mouthOpen: 0, gazeX: 0, gazeY: 0, blinkL: 0, blinkR: 0,
   shoulderY: 0.56, hipY: 0.82, ankleLY: 0.94, ankleRY: 0.94, bodyRoll: 0, bodyPitch: 0,
 };
+
+type FrameSize = { width: number; height: number };
+
+export function hasAspectRatioChanged(prev: FrameSize | null, next: FrameSize): boolean {
+  if (!prev || ![prev.width, prev.height, next.width, next.height].every(n => Number.isFinite(n) && n > 0)) return false;
+  const a = prev.width / prev.height;
+  const b = next.width / next.height;
+  return Math.abs(b - a) / Math.max(a, b) > 0.05;
+}
 
 /**
  * Unified 100% offline local MediaPipe 4-in-1 Mocap Tracker:
@@ -119,6 +129,8 @@ export class FullBodyMocapTracker {
   private lowFpsSinceMs = 0;
   private degradedLevel: 'none' | 'pose_off' | 'hand_throttled' | 'face_only' = 'none';
 
+  private lastFrameSize: FrameSize | null = null;
+  private recalibrateRequired = false;
   private calibration = { ...neutralPose };
   private lastRawPose = { ...neutralPose };
 
@@ -337,6 +349,8 @@ export class FullBodyMocapTracker {
   }
 
   public stop(): void {
+    this.lastFrameSize = null;
+    this.recalibrateRequired = false;
     this.sessionSeq++;
     this.running = false;
     this.detector = undefined;
@@ -380,7 +394,25 @@ export class FullBodyMocapTracker {
     return { ...this.delegates };
   }
 
+  public invalidateCalibration(markRecalibrate = true): void {
+    this.calibration = { ...neutralPose };
+    this.lastRawPose = { ...neutralPose };
+    this.filters.clear();
+    this.smoothed = {};
+    this.headGuide.reset();
+    this.faceWindow.reset();
+    this.prevWristX.clear();
+    this.prevArmL = this.prevArmR = 0;
+    this.groovePhase = 0;
+    this.recalibrateRequired = markRecalibrate;
+  }
+
+  public isRecalibrationRequired(): boolean {
+    return this.recalibrateRequired;
+  }
+
   public calibrateNeutral(): void {
+    this.recalibrateRequired = false;
     this.calibration = { ...this.lastRawPose };
     this.degradedLevel = 'none';
     this.lowFpsSinceMs = 0;
@@ -403,7 +435,11 @@ export class FullBodyMocapTracker {
   public resetProjectionMode(mode: 'full' | 'upper', requireBody: boolean, newSource = false): boolean {
     // Calibration belongs to one physical stream. A different mapping of
     // that stream keeps its neutral values, never old uncalibrated limbs.
-    if (newSource) this.calibration = { ...neutralPose };
+    if (newSource) {
+      this.lastFrameSize = null;
+      this.recalibrateRequired = false;
+      this.calibration = { ...neutralPose };
+    }
     this.lastRawPose = { ...this.calibration };
     const missingHands = (!this.detector || this.detector === 'hand') && !this.gestureRecognizer;
     const missingPose = (!this.detector || this.detector === 'pose') && !this.poseLandmarker;
@@ -476,9 +512,16 @@ export class FullBodyMocapTracker {
 
     const now = performance.now();
     const time = 'timestamp' in input ? input.timestamp / 1e6 : input.currentTime;
-    const hasSize = 'displayWidth' in input ? input.displayWidth > 0 && input.displayHeight > 0
-      : input.videoWidth > 0 && input.videoHeight > 0;
-    if (time === this.lastVideoTime) {
+    const width = 'displayWidth' in input ? input.displayWidth : input.videoWidth;
+    const height = 'displayHeight' in input ? input.displayHeight : input.videoHeight;
+    const hasSize = width > 0 && height > 0;
+    const frameW = hasSize ? width : 1;
+    const frameH = hasSize ? height : 1;
+    const size = hasSize ? { width, height } : null;
+    const rotated = size && hasAspectRatioChanged(this.lastFrameSize, size);
+    if (rotated) this.invalidateCalibration();
+    if (size) this.lastFrameSize = size;
+    if (time === this.lastVideoTime && !rotated) {
       return {
         params: options?.manualProjection ? null : Object.keys(this.smoothed).length ? this.smoothed : null,
         decision: null,
@@ -557,6 +600,7 @@ export class FullBodyMocapTracker {
     const target: Partial<ParamValues> = {};
     const manual = Boolean(options?.manualProjection);
     const measurements: NonNullable<FullBodyStepResult['measurements']> = {
+      ...(rotated && { recalibrateRequired: true }),
       frameAt: now,
       face: hasFace,
       params: {},
@@ -791,18 +835,20 @@ export class FullBodyMocapTracker {
         const rAnkle = plm[28];
 
         const shMidY = (lSh.y + rSh.y) * 0.5;
-        const shSpan = Math.max(0.08, Math.hypot(lSh.x - rSh.x, lSh.y - rSh.y));
+        const shDxPx = (lSh.x - rSh.x) * frameW;
+        const shDyPx = (lSh.y - rSh.y) * frameH;
+        const shSpanPx = Math.max(0.08 * Math.min(frameW, frameH), Math.hypot(shDxPx, shDyPx));
         const hipMidY = (lHip.y + rHip.y) * 0.5;
 
-        const rawRollDeg = Math.atan2(lSh.y - rSh.y, lSh.x - rSh.x) * (180 / Math.PI);
+        const rawRollDeg = Math.atan2(shDyPx, shDxPx) * (180 / Math.PI);
         // Normalize roll around 0 (since lSh.x > rSh.x in webcam coords -> angle near 0 or ±180)
         let normRoll = rawRollDeg;
         if (normRoll > 90) normRoll -= 180;
         if (normRoll < -90) normRoll += 180;
 
         // Torso pitch proxy: nose-to-shoulder vertical compression
-        const noseY = plm[0]?.y ?? shMidY - 0.16;
-        const rawPitch = ((shMidY - noseY) / shSpan - 0.72) * 35;
+        const noseOffsetPx = plm[0] ? (shMidY - plm[0].y) * frameH : shSpanPx * 0.72;
+        const rawPitch = (noseOffsetPx / shSpanPx - 0.72) * 35;
 
         this.lastRawPose.shoulderY = shMidY;
         this.lastRawPose.hipY = hipMidY;
@@ -812,8 +858,8 @@ export class FullBodyMocapTracker {
         this.lastRawPose.bodyPitch = rawPitch;
 
         // Continuous arm raise [-1..1] mapped from wrist relative to shoulder
-        const armRawL = clamp((lSh.y - lWr.y) / (shSpan * 1.25), -1, 1);
-        const armRawR = clamp((rSh.y - rWr.y) / (shSpan * 1.25), -1, 1);
+        const armRawL = clamp((lSh.y - lWr.y) * frameH / (shSpanPx * 1.25), -1, 1);
+        const armRawR = clamp((rSh.y - rWr.y) * frameH / (shSpanPx * 1.25), -1, 1);
         const mappedArmL = config.mirror ? armRawR : armRawL;
         const mappedArmR = config.mirror ? armRawL : armRawR;
 
@@ -832,14 +878,14 @@ export class FullBodyMocapTracker {
 
         if (config.poseMode === 'full') {
           // Real full-body jump/crouch & ankle step tracking
-          bounceY = clamp((this.calibration.shoulderY - shMidY) / (shSpan * 0.48), -1, 1);
-          const liftL = clamp((this.calibration.ankleLY - lAnkle.y) / (shSpan * 0.36), 0, 1);
-          const liftR = clamp((this.calibration.ankleRY - rAnkle.y) / (shSpan * 0.36), 0, 1);
+          bounceY = clamp((this.calibration.shoulderY - shMidY) * frameH / (shSpanPx * 0.48), -1, 1);
+          const liftL = clamp((this.calibration.ankleLY - lAnkle.y) * frameH / (shSpanPx * 0.36), 0, 1);
+          const liftR = clamp((this.calibration.ankleRY - rAnkle.y) * frameH / (shSpanPx * 0.36), 0, 1);
           legL = config.mirror ? liftR : liftL;
           legR = config.mirror ? liftL : liftR;
         } else {
           // Upper-body groove mode: synthesize cute Q-elastic bounce & alternating shoe steps from shoulder rhythm & sway!
-          bounceY = clamp((this.calibration.shoulderY - shMidY) / (shSpan * 0.36), -0.9, 0.9);
+          bounceY = clamp((this.calibration.shoulderY - shMidY) * frameH / (shSpanPx * 0.36), -0.9, 0.9);
           const swayFactor = clamp(Math.abs(bodyRoll) / 7.5 + Math.abs(bounceY) * 0.7, 0, 1);
           this.groovePhase += dt * (4.2 + swayFactor * 3.8);
           if (!manual && swayFactor > 0.14) {

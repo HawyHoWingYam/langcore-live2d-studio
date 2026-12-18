@@ -4,7 +4,7 @@ import {
   type ParamValues,
   type ParamId,
 } from '../types/live2d.ts';
-import { FullBodyMocapTracker, type FullBodyStepResult } from './fullBodyMocap.ts';
+import { FullBodyMocapTracker, hasAspectRatioChanged, type FullBodyStepResult } from './fullBodyMocap.ts';
 
 import { ProjectionInference, ParallelProjectionInference } from './projectionInference.ts';
 import { usesCamera, type StageMode } from './stagePerformance.ts';
@@ -107,6 +107,19 @@ export class StageObservations {
     return this.present.has(key) && (this.age(key, now) ?? Infinity) <= STALE_MS;
   }
 
+  private recalibrateRequired = false;
+  private calibratedAt = -Infinity;
+
+  markRecalibrationRequired() {
+    this.recalibrateRequired = true;
+    this.resetSteps();
+  }
+
+  clearRecalibrationRequired(at = -Infinity) {
+    this.recalibrateRequired = false;
+    this.calibratedAt = at;
+  }
+
   resetSteps() {
     if (this.shoulders) this.settleUntil = Infinity;
     this.shoulders = undefined;
@@ -165,6 +178,7 @@ export class StageObservations {
 
   record(measurements: FreshMeasurements, fps: number, now: number, missed = 0) {
     const m = measurements;
+    if (m.recalibrateRequired && m.frameAt >= this.calibratedAt) this.markRecalibrationRequired();
     this.checkLatch(now);
     const group = m.detector ?? 'all';
     if (m.delegates) this.setDelegates(m.delegates);
@@ -221,6 +235,7 @@ export class StageObservations {
   status(now: number) {
     this.checkLatch(now);
     const issues: string[] = [];
+    if (this.recalibrateRequired) issues.push('recalibrate-required');
     const body = this.mode !== 'face';
     if (!this.fresh('frame', now)) issues.push('frame');
     if (!this.fresh('face', now)) issues.push('face');
@@ -246,6 +261,7 @@ export class StageObservations {
       dropped: this.dropped,
       delegates: { ...this.delegates },
       requestedDelegate: this.requestedDelegate,
+      recalibrateRequired: this.recalibrateRequired,
       rearm: [...this.blocked], warning: issues.length ? issues.join(',') : null,
     };
   }
@@ -265,6 +281,8 @@ export type CameraReport = (status: string, detail?: string, tracking?: ReturnTy
 // preview, no persisted state or camera reconnect may initiate capture.
 export class StageCamera {
   private preview: StageCameraPreview;
+  private videoSize: { width: number; height: number } | null = null;
+  private recalibratePending = false;
   private tracker = new FullBodyMocapTracker();
   private inference: ProjectionInference | ParallelProjectionInference | null = null;
   private cfg = createDefaultTrackingConfig();
@@ -333,6 +351,7 @@ export class StageCamera {
   stop(retain = false) {
     this.preview.stop();
     this.epoch++;
+    this.video.removeEventListener?.('resize', this.checkVideoAspect);
     this.removeEnded?.();
     this.removeEnded = null;
     if (this.nextVideoFrame !== null) this.video.cancelVideoFrameCallback(this.nextVideoFrame);
@@ -346,6 +365,8 @@ export class StageCamera {
     this.inference?.stop();
     this.tracker.stop();
     if (!retain) {
+      this.videoSize = null;
+      this.recalibratePending = false;
       this.data = null;
       this.faulted = false;
     }
@@ -367,6 +388,7 @@ export class StageCamera {
       this.stop();
       return;
     }
+    if (this.tracker.isRunning() && (!command.startCamera || command.deviceId === this.deviceId)) this.checkVideoAspect();
     if (command.calibrate && !changed && !command.startCamera && this.tracker.isRunning() && this.data) {
       const state = this.data.status(performance.now());
       const sameSource = !('deviceId' in command) || command.deviceId === this.deviceId;
@@ -376,6 +398,10 @@ export class StageCamera {
           this.data.resetSteps();
           if (this.inference) this.inference.calibrate();
           else this.tracker.calibrateNeutral();
+          const pending = this.recalibratePending || state.recalibrateRequired;
+          this.recalibratePending = false;
+          this.data.clearRecalibrationRequired(performance.now());
+          if (pending) this.report('tracking', undefined, this.data.status(performance.now()));
         } catch { return this.fault('tracking-error'); }
       }
       else this.report('tracking', undefined, {
@@ -400,6 +426,8 @@ export class StageCamera {
     }
     const restart = command.startCamera && this.data?.status(performance.now()).rearm.includes('frame');
     if (!restart && !this.pending && this.tracker.isRunning() && requestedDevice === this.deviceId) {
+      const preserveRecalibrate = this.recalibratePending || Boolean(this.data?.status(performance.now()).recalibrateRequired);
+      this.recalibratePending = preserveRecalibrate;
       const epoch = this.epoch;
       const cfg = this.cfg;
       const current = () => epoch === this.epoch && cfg === this.cfg && this.tracker.isRunning();
@@ -413,6 +441,7 @@ export class StageCamera {
           // worker reloads. Don't start a frame-loss clock with no active slot.
           const reqDel = this.cpuOnly ? 'CPU' : 'GPU';
           this.data = this.inference.acceptingFrames ? new StageObservations(mode, now, true, reqDel) : null;
+          if (preserveRecalibrate) this.data?.markRecalibrationRequired();
           this.startupTimer = setTimeout(() => {
             if (current()) this.fault('camera-start-timeout');
           }, START_TIMEOUT_MS);
@@ -431,6 +460,7 @@ export class StageCamera {
         if (current()) this.fault('tracking-error');
         return;
       }
+      if (this.recalibratePending) this.data.markRecalibrationRequired();
       this.report('camera-started');
       return;
     }
@@ -447,6 +477,8 @@ export class StageCamera {
   }
 
   private async openSource(epoch: number) {
+    this.videoSize = null;
+    this.recalibratePending = false;
     const current = () => {
       if (epoch !== this.epoch || !this.tracker.isRunning()) return false;
       if (performance.now() < this.openUntil) return true;
@@ -483,6 +515,8 @@ export class StageCamera {
       this.startupTimer = null;
       this.pending = null;
       this.data = new StageObservations(this.mode, performance.now(), false, this.cpuOnly ? 'CPU' : 'GPU');
+      this.checkVideoAspect();
+      this.video.addEventListener?.('resize', this.checkVideoAspect);
       if (!this.inference) this.data.setDelegates(this.tracker.getDelegates());
       this.report('camera-started');
       if (epoch !== this.epoch) return;
@@ -507,8 +541,28 @@ export class StageCamera {
     }
   }
 
+  private checkVideoAspect = () => {
+    const { videoWidth: width, videoHeight: height } = this.video;
+    if (!(width > 0 && height > 0)) return;
+    const size = { width, height };
+    if (!this.videoSize) {
+      this.videoSize = size;
+      return;
+    }
+    if (!hasAspectRatioChanged(this.videoSize, size)) return;
+    this.videoSize = size;
+    this.recalibratePending = true;
+    if (this.inference) this.inference.resetCalibration();
+    else this.tracker.invalidateCalibration(true);
+    if (this.data) {
+      this.data.markRecalibrationRequired();
+      this.report('tracking', undefined, this.data.status(performance.now()));
+    }
+  };
+
   private measure(missed: number) {
     if (this.data && this.tracker.isRunning()) {
+      this.checkVideoAspect();
       if (this.preview.isActive()) {
         void this.preview.capture(this.video, {
           mode: this.mode, active: true, ...this.data.status(performance.now()),

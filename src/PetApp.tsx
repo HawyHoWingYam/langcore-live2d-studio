@@ -36,6 +36,7 @@ import { AudioLipSyncAnalyzer } from './engine/faceTracker';
 import { FullBodyMocapTracker } from './engine/fullBodyMocap';
 import { resolvePartVisibilityWithRules } from './engine/gestureStateMachine';
 import { AgentDriverEngine } from './engine/agentDriver';
+import { shouldEnablePetBridges } from './engine/petEmbedGuard';
 import { PetBridgeSocket } from './bridge/petBridgeClient';
 import { useI18n } from './i18n/translations';
 
@@ -96,7 +97,7 @@ function getInitialCharacterId(): string {
 
 const IS_STAGE_EMBED =
   typeof window !== 'undefined' &&
-  new URLSearchParams(window.location.search).get('stage') === '1';
+  !shouldEnablePetBridges(window.location.search);
 
 function charactersEqual(a: PetCharacterOption[], b: PetCharacterOption[]): boolean {
   if (a.length !== b.length) return false;
@@ -144,6 +145,7 @@ export function PetApp() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const resizeGripRef = useRef<HTMLDivElement | null>(null);
 
+  const [contextRestoreTick, setContextRestoreTick] = useState(0);
   const rendererRef = useRef<Live2DWebGLRenderer | null>(null);
   const physicsRef = useRef<Live2DPhysicsEngine>(new Live2DPhysicsEngine());
   const trackerRef = useRef<FullBodyMocapTracker>(new FullBodyMocapTracker());
@@ -358,7 +360,9 @@ export function PetApp() {
   // Initialize WebGL2 renderer once
   useEffect(() => {
     if (canvasRef.current && !rendererRef.current) {
-      rendererRef.current = new Live2DWebGLRenderer(canvasRef.current);
+      rendererRef.current = new Live2DWebGLRenderer(canvasRef.current, {
+        onContextRestored: () => setContextRestoreTick((n) => n + 1),
+      });
     }
     return () => {
       if (toastTimerRef.current !== null) {
@@ -379,7 +383,7 @@ export function PetApp() {
     return activeChar?.rigUrl ?? '';
   }, [characterId, characters, defaultCharacters]);
 
-  // Load / hot-swap character rig (strictly keyed on primitive activeRigUrl)
+  // Reload the active rig after a character change or WebGL restoration.
   useEffect(() => {
     if (!activeRigUrl) return;
     let cancelled = false;
@@ -440,7 +444,7 @@ export function PetApp() {
     return () => {
       cancelled = true;
     };
-  }, [activeRigUrl, characterId]);
+  }, [activeRigUrl, characterId, contextRestoreTick]);
 
   // Apply synced state from Studio WebUI
   const applySyncState = useCallback(
@@ -492,6 +496,7 @@ export function PetApp() {
 
   // Connect to local Vite bridge WebSocket (role=pet)
   useEffect(() => {
+    if (IS_STAGE_EMBED) return;
     const sock = new PetBridgeSocket(
       'pet',
       (msg: PetBridgeMessage) => {
@@ -566,6 +571,7 @@ export function PetApp() {
 
   // Local dev Agent Driver WebSocket bridge (role=pet)
   useEffect(() => {
+    if (IS_STAGE_EMBED) return;
     const engine = new AgentDriverEngine({
       role: 'pet',
       getCanvas: () => canvasRef.current,

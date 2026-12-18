@@ -1,3 +1,5 @@
+import { isAuthorizedLocalRequest } from './agentDriverCore.ts';
+export { isLocalHostHeader, isLoopbackAddress, isAllowedOrigin, isAuthorizedLocalRequest } from './agentDriverCore.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   PetBridgeMessage,
@@ -47,19 +49,6 @@ export function isPetWsUpgradePath(url: string | undefined): boolean {
   }
 }
 
-export function isLocalHostHeader(host: string | undefined): boolean {
-  if (!host) return false;
-  const lower = host.trim().toLowerCase();
-  return (
-    lower === 'localhost' ||
-    lower.startsWith('localhost:') ||
-    lower === '127.0.0.1' ||
-    lower.startsWith('127.0.0.1:') ||
-    lower === '[::1]' ||
-    lower.startsWith('[::1]:')
-  );
-}
-
 function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -102,7 +91,10 @@ function safeSend(ws: WsLike, msg: PetBridgeMessage): void {
   }
 }
 
-export function createPetBridgeCore(launcher: PetProcessLauncher): PetBridgeCore {
+export function createPetBridgeCore(
+  launcher: PetProcessLauncher,
+  { allowLan = false }: { allowLan?: boolean } = {},
+): PetBridgeCore {
   const studioClients = new Set<WsLike>();
   const petClients = new Set<WsLike>();
 
@@ -243,7 +235,7 @@ export function createPetBridgeCore(launcher: PetProcessLauncher): PetBridgeCore
       return false;
     }
 
-    if (!isLocalHostHeader(req.headers.host)) {
+    if (!isAuthorizedLocalRequest(req, allowLan)) {
       sendJson(res, 403, { ok: false, error: 'LOCAL_ONLY' });
       return true;
     }

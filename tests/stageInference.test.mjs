@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ProjectionInference } from '../src/engine/projectionInference.ts';
 import { StageCamera, StageObservations } from '../src/engine/stageCamera.ts';
-import { FullBodyMocapTracker } from '../src/engine/fullBodyMocap.ts';
+import { FullBodyMocapTracker, hasAspectRatioChanged } from '../src/engine/fullBodyMocap.ts';
 import { createDefaultTrackingConfig } from '../src/types/live2d.ts';
 
 const config = (body = false) => createDefaultTrackingConfig({
@@ -90,6 +90,8 @@ function harness(t, parallel = false, hardwareConcurrency = 4) {
   let id = 0, presented = 0;
   const video = {
     readyState: 2, currentTime: 0, videoWidth: 1280, videoHeight: 720,
+    addEventListener(type, fn) { if (type === 'resize') this.resize = fn; },
+    removeEventListener(type, fn) { if (type === 'resize' && this.resize === fn) delete this.resize; },
     async play() {},
     requestVideoFrameCallback(cb) { callbacks.set(++id, cb); return id; },
     cancelVideoFrameCallback(n) { callbacks.delete(n); },
@@ -780,6 +782,11 @@ test('worker releases stale, failed and successful frames exactly once, includin
   assert.equal(prepare.mock.callCount(), 1);
   await send({ type: 'configure', config: config(), revision: 2, newSource: true });
   await send({ type: 'configure', config: config(true), revision: 1, newSource: false });
+  const reset = t.mock.method(prototype, 'invalidateCalibration');
+  await send({ type: 'reset-calibration', revision: 1 });
+  await send({ type: 'reset-calibration', revision: 2 });
+  assert.equal(reset.mock.callCount(), 1);
+  assert.deepEqual(reset.mock.calls[0].arguments, [true]);
   await send({ type: 'calibrate', revision: 1 });
   await send({ type: 'calibrate', revision: 2 });
   assert.equal(calibrate.mock.callCount(), 1);
@@ -1261,3 +1268,142 @@ test('detector timestamps only advance and stale observations cannot cross chann
   data.record({detector:'pose',face:false,pose:true,params:{ParamLegR:0.6},frameAt:150},30,410);
   assert.equal(data.held.ParamLegR,0.4);
 });
+
+test('aspect comparison ignores invalid sizes and small or proportional resizes', () => {
+  const size = { width: 1280, height: 720 };
+  assert.equal(hasAspectRatioChanged(null, size), false);
+  for (const width of [0, -1, Infinity, NaN, 1240, 1280]) {
+    assert.equal(hasAspectRatioChanged(size, { width, height: 720 }), false);
+    assert.equal(hasAspectRatioChanged({ width, height: 720 }, size), false);
+  }
+  assert.equal(hasAspectRatioChanged(size, { width: 640, height: 360 }), false);
+  assert.ok(hasAspectRatioChanged(size, { width: 720, height: 1280 }));
+});
+
+function poseTracker() {
+  const tracker = new FullBodyMocapTracker();
+  tracker.running = true;
+  tracker.faceLandmarker = { detectForVideo: () => null };
+  tracker.gestureRecognizer = { recognizeForVideo: () => null };
+  const points = Array.from({ length: 33 }, () => ({ x: .5, y: .5, z: 0, visibility: 1 }));
+  tracker.poseLandmarker = { detectForVideo: () => ({ landmarks: [points] }) };
+  let timestamp = 0;
+  function step(width, height) {
+    for (const [i, dx, dy] of [[11, 90, 9], [12, -90, -9], [0, 0, -110], [15, 110, -60],
+      [16, -110, 70], [27, 45, 230], [28, -45, 250]]) {
+      points[i].x = .5 + dx / width;
+      points[i].y = .5 + dy / height;
+    }
+    return tracker.step(config(true), {
+      manualProjection: true, frame: { timestamp: timestamp += 33000, displayWidth: width, displayHeight: height },
+    }).measurements;
+  }
+  return { tracker, step };
+}
+
+test('identical physical poses map to identical body, arm and leg channels in portrait and landscape', () => {
+  function params(w, h) {
+    const { tracker, step } = poseTracker();
+    Object.assign(tracker.lastRawPose, { shoulderY: .5 + 20 / h, ankleLY: .5 + 270 / h, ankleRY: .5 + 270 / h });
+    tracker.calibrateNeutral();
+    return step(w, h).params;
+  }
+  const a = params(1280, 720), b = params(720, 1280);
+  for (const key of ['ParamBodyAngleZ', 'ParamBodyAngleY', 'ParamArmL', 'ParamArmR', 'ParamBodyY', 'ParamLegL', 'ParamLegR']) {
+    assert.ok(Math.abs(a[key] - b[key]) < 1e-6, key);
+    assert.ok(Math.abs(a[key]) > 0, key);
+  }
+});
+
+test('tracker rotation resets neutral pose and filters even across a same-source mode change', () => {
+  const { tracker, step } = poseTracker();
+  step(1280, 720);
+  tracker.calibrateNeutral();
+  tracker.resetProjectionMode('upper', true);
+  tracker.filters.set('stale', {});
+  tracker.smoothed.stale = 1;
+  const m = step(720, 1280);
+  assert.ok(m.recalibrateRequired && tracker.isRecalibrationRequired());
+  assert.equal(tracker.calibration.shoulderY, .56);
+  assert.equal(tracker.filters.has('stale'), false);
+  assert.equal(tracker.smoothed.stale, undefined);
+  const obs = new StageObservations('upper', m.frameAt);
+  obs.record(m, 30, m.frameAt);
+  assert.match(obs.status(m.frameAt).warning, /recalibrate-required/);
+  assert.equal(step(720, 1280).recalibrateRequired, undefined);
+  tracker.calibrateNeutral();
+  assert.equal(tracker.isRecalibrationRequired(), false);
+  tracker.resetProjectionMode('full', true, true);
+  assert.equal(step(1280, 720).recalibrateRequired, undefined);
+  tracker.stop();
+  assert.equal(tracker.lastFrameSize, null);
+});
+
+test('late worker frames cannot re-arm calibration, but new warnings survive a mode switch', async t => {
+  const h = harness(t);
+  await h.start('face');
+  const [worker] = h.workers;
+  const flagged = { ...sample(), recalibrateRequired: true };
+  const required = () => h.camera.data.status(h.clock.now).recalibrateRequired;
+  h.video.tick();
+  worker.result(worker.last('frame'), flagged);
+  assert.ok(required());
+
+  h.video.tick();
+  const pending = worker.last('frame');
+  h.clock.now += 10;
+  await h.camera.configure('face', { calibrate: true });
+  assert.ok(worker.last('calibrate'));
+  assert.equal(required(), false);
+  worker.result(pending, flagged);
+  assert.equal(required(), false);
+
+  h.video.tick();
+  worker.result(worker.last('frame'), flagged);
+  assert.ok(required());
+  await h.camera.configure('upper', {});
+  assert.ok(required());
+});
+
+for (const path of ['main', 'worker', 'parallel']) {
+  test(path + ' camera rotation signals immediately, persists through remapping and clears on calibration', async t => {
+    const h = harness(t, path === 'parallel');
+    const { camera, video, reports, workers, clock } = h;
+    if (path === 'main') {
+      camera.inference = null;
+      t.mock.method(camera.tracker, 'start', async function () {
+        this.running = true;
+        video.srcObject = await h.media.getUserMedia({ audio: false });
+        this.stream = video.srcObject;
+        this.gestureRecognizer = { close() {} };
+        this.poseLandmarker = { close() {} };
+      });
+      t.mock.method(camera.tracker, 'step', () => ({ measurements: { ...sample(), frameAt: clock.now }, telemetry: { fps: 30 } }));
+    }
+    await h.start('upper');
+    video.tick();
+    for (const worker of workers) {
+      assert.equal(worker.last('reset-calibration'), undefined);
+      if (worker.last('frame')) worker.result(worker.last('frame'));
+    }
+    video.videoWidth = 720;
+    video.videoHeight = 1280;
+    if (path === 'main') video.tick();
+    else video.resize();
+    assert.ok(reports.at(-1)[2].recalibrateRequired);
+    assert.match(reports.at(-1)[2].warning, /recalibrate-required/);
+    if (path === 'main') assert.ok(camera.tracker.isRecalibrationRequired());
+    for (const worker of workers)
+      assert.equal(worker.last('reset-calibration').revision, worker.last('configure').revision);
+    await camera.configure('face', {});
+    assert.ok(camera.data.status(clock.now).recalibrateRequired);
+    video.tick();
+    if (workers.length) workers[0].result(workers[0].last('frame'));
+    await camera.configure('face', { calibrate: true });
+    assert.equal(reports.at(-1)[2].recalibrateRequired, false);
+    assert.equal(reports.at(-1)[2].warning, null);
+    assert.equal(camera.tracker.isRecalibrationRequired(), false);
+    camera.stop();
+    assert.equal(video.resize, undefined);
+  });
+}

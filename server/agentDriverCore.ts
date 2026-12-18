@@ -29,6 +29,7 @@ export interface AgentWsLike {
 }
 
 export interface AgentDriverCoreOptions {
+  stagePrimaryGraceMs?: number;
   projectRoot: string;
   /** Explicitly opt in to non-loopback LAN clients (`AGENT_DRIVER_ALLOW_LAN=1`). Default false. */
   allowLan?: boolean;
@@ -359,7 +360,30 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
     return `${prefix}-${Date.now()}-${requestSeq}`;
   }
 
+  const stagePrimaryGraceMs = options.stagePrimaryGraceMs ?? 7000;
+  let stagePrimaryHoldUntil = 0;
+  let holdTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function clearStageHold() {
+    clearTimeout(holdTimer);
+    holdTimer = undefined;
+    stagePrimaryHoldUntil = 0;
+  }
+
+  function holdStage(clientId: string) {
+    clearStageHold();
+    stagePrimaryHoldUntil = Date.now() + stagePrimaryGraceMs;
+    lastEvent = { clientId, role: 'stage_primary', event: 'error', detail: 'stage-primary-disconnected', ts: Date.now() };
+    holdTimer = setTimeout(() => {
+      clearStageHold();
+      lastEvent = { clientId, role: 'stage_primary', event: 'error', detail: 'stage-primary-lost', ts: Date.now() };
+      reconcilePrimary();
+    }, stagePrimaryGraceMs);
+    holdTimer.unref?.();
+  }
+
   function pickPrimaryClientId(): string | null {
+    if (stagePrimaryHoldUntil > Date.now()) return null;
     // Prefer Desktop Pet when open (Studio pauses rendering when Pet is active),
     // otherwise pick the most recently connected Studio client.
     let latestPet: ConnectedClient | null = null;
@@ -451,6 +475,7 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
       connectedAt: Date.now(),
       capabilities: makeDefaultCapabilities(role),
     };
+    if (role === 'stage_primary') clearStageHold();
     clients.set(clientId, entry);
     reconcilePrimary(clientId);
 
@@ -515,7 +540,13 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
     });
 
     const cleanup = () => {
+      if (!clients.has(clientId)) return;
       clients.delete(clientId);
+      if (role === 'stage_primary' && primaryClientId === clientId && stagePrimaryGraceMs > 0 &&
+          ![...clients.values()].some(c => c.role === 'stage_primary' && c.ws.readyState === WS_OPEN)) {
+        primaryClientId = null;
+        holdStage(clientId);
+      }
       reconcilePrimary();
     };
     ws.on('close', cleanup);
@@ -773,7 +804,8 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
       }
 
       // Guarantee single audio/recording owner even when targeting `'all'` or multiple clients
-      const stageActive = primaryClientId && clients.get(primaryClientId)?.role === 'stage_primary';
+      const stageActive = stagePrimaryHoldUntil > Date.now() ||
+        (primaryClientId && clients.get(primaryClientId)?.role === 'stage_primary');
       const audioOwnerId = stageActive ? null :
         (targets.find((c) => c.clientId === primaryClientId)?.clientId ?? targets[0].clientId);
 
@@ -922,6 +954,7 @@ export function createAgentDriverCore(options: AgentDriverCoreOptions): AgentDri
         // ignore close errors during shutdown
       }
     }
+    clearStageHold();
     clients.clear();
     primaryClientId = null;
   }
