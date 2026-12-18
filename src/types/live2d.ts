@@ -69,7 +69,19 @@ export interface ParamDefinition {
   readOnlyPhysics?: boolean;
 }
 
-export type ParamValues = Record<ParamId, number>;
+export type ParamValues = Record<ParamId, number> & {
+  ParamEyeLStarry?: number;
+  ParamEyeRStarry?: number;
+};
+
+export function resolveEyeStarryForSide(
+  params: Pick<ParamValues, 'ParamEyeStarry' | 'ParamEyeLStarry' | 'ParamEyeRStarry'>, isLeft: boolean
+): number {
+  const override = isLeft ? params.ParamEyeLStarry : params.ParamEyeRStarry;
+  const value = typeof override === 'number' && Number.isFinite(override) && override >= 0
+    ? override : params.ParamEyeStarry;
+  return Math.max(0, Math.min(1, value));
+}
 
 export interface PartRect {
   x: number;
@@ -538,7 +550,7 @@ export const EXPRESSION_PRESETS: ExpressionPreset[] = [
     name: 'Sleepy',
     nameZh: '困倦',
     accent: '#7E93BE',
-    description: '轻闭双眼微张嘴 · SLEEPY',
+    description: '轻闭双眼大呵欠 · SLEEPY YAWN',
     params: {
       ParamEyeLOpen: 0.0,
       ParamEyeROpen: 0.0,
@@ -551,10 +563,10 @@ export const EXPRESSION_PRESETS: ExpressionPreset[] = [
       ParamBrowRAngle: 0.45,
       ParamBrowLForm: -0.15,
       ParamBrowRForm: -0.15,
-      ParamMouthOpenY: 0.24,
-      ParamMouthForm: -0.22,
-      ParamMouthFunnel: 0.55,
-      ParamMouthPucker: 0.35,
+      ParamMouthOpenY: 0.95,
+      ParamMouthForm: -0.25,
+      ParamMouthFunnel: 0.92,
+      ParamMouthPucker: 0.05,
       ParamMouthX: 0,
       ParamCheekPuff: 0,
       ParamCheek: 0.52,

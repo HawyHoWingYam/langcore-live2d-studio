@@ -53,7 +53,7 @@ test('preview defaults off and never allocates a canvas for invalid video dimens
 
 test('preview letterboxes and mirrors the source, returning JPEG bytes at the requested cadence', async () => {
   const { preview, calls, frames, advance } = sampler();
-  preview.configure(true, 'desk');
+  preview.configure(true, 'desk', 'video');
   await preview.capture(video, tracking);
   assert.deepEqual(calls, [
     ['canvas', 320, 180],
@@ -81,7 +81,7 @@ test('preview drops frames while encoding and allows a same-token heartbeat', as
   advance(500);
   preview.configure(true, 'desk');
   await preview.capture(video, tracking);
-  assert.equal(calls.filter(([op]) => op === 'draw').length, 1);
+  assert.equal(calls.filter(([op]) => op === 'fill').length, 1);
   pending.resolve(blob);
   await capture;
   assert.equal(frames.length, 1);
@@ -181,7 +181,7 @@ test('StageCamera reuses its tracker video and cancels preview on stop, fault an
   await camera.configure('face', { startCamera: true });
   camera.sample();
   assert.deepEqual(draws, []);
-  camera.setPreview(true, 'desk');
+  camera.setPreview(true, 'desk', 'video');
   for (now = 0; now < 1000; now++) {
     camera.sample();
     await Promise.resolve();
@@ -194,10 +194,10 @@ test('StageCamera reuses its tracker video and cancels preview on stop, fault an
   assert.equal(frames[0].tracking.active, true);
   camera.stop();
   assert.equal(camera.preview.isActive(), false);
-  camera.setPreview(true, 'desk');
+  camera.setPreview(true, 'desk', 'video');
   camera.fault('camera-ended');
   assert.equal(camera.preview.isActive(), false);
-  camera.setPreview(true, 'desk');
+  camera.setPreview(true, 'desk', 'video');
   camera.dispose();
   assert.equal(camera.preview.isActive(), false);
   assert.doesNotMatch(JSON.stringify(reports), /"bytes"|"token"/);
@@ -310,4 +310,36 @@ test('portrait preview is opt-in and resizes back to landscape', async () => {
     await preview.capture(video, tracking);
     assert.deepEqual([canvas.width, canvas.height], [320, 180]);
   }
+});
+
+test('skeleton fails closed and a same-token switch discards pending video bytes', async () => {
+  const { preview, calls, frames, canvas, advance } = sampler();
+  preview.configure(true, 'desk');
+  await preview.capture(video, tracking);
+  assert.deepEqual(calls[2], ['fill', '#000000', 0, 0, 320, 180]);
+  assert.equal(calls.some(c => c[0] === 'draw'), false);
+  const pending = Promise.withResolvers();
+  preview.configure(true, 'desk', 'video');
+  canvas.convertToBlob = () => pending.promise;
+  const videoCapture = preview.capture(video, tracking);
+  const epoch = preview.epoch;
+  preview.configure(true, 'desk', 'unknown');
+  assert.equal(preview.getPreviewMode(), 'skeleton');
+  assert.ok(preview.epoch > epoch);
+  pending.resolve(blob);
+  await videoCapture;
+  assert.equal(frames.length, 1);
+  advance(200);
+  const colors = [], moves = [];
+  Object.assign(canvas.getContext(), {
+    beginPath() {}, moveTo(...pt) { moves.push(pt); }, lineTo() {}, stroke() { colors.push(this.strokeStyle); },
+  });
+  await preview.capture(video, tracking, true, { face: { leftEye: [[.25,.5],[.3,.5]] },
+    hands: [{ side: 'L', points: [[.4,.5]] }], pose: [] });
+  assert.ok(['#F59E0B','#FF6B8B','#38BDF8','#6EF24C'].every(c => colors.includes(c)));
+  assert.ok(moves.some(([x,y]) => x === 220 && y === 90));
+  assert.equal(calls.filter(c => c[0] === 'draw').length, 1);
+  preview.configure(true, 'desk', 'video');
+  preview.stop();
+  assert.equal(preview.getPreviewMode(), 'skeleton');
 });

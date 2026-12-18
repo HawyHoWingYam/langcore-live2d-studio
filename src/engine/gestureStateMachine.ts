@@ -1,3 +1,4 @@
+import type { FacialValues } from './expressionCompositor.ts';
 import type { ParsedRigManifest, CharacterPropSpec } from '../characters/types';
 import type { ParamValues } from '../types/live2d';
 
@@ -23,6 +24,9 @@ export interface PoseObservation {
   confidence: number;
   /** Character-space shoulder Y (0 top .. 1 bottom), used to check raised hands. */
   shoulderY: number;
+  shoulderYLeft?: number;
+  shoulderYRight?: number;
+  shoulderSpanNorm?: number;
   /** Vertical body bounce [-1..1] (positive = jump up, negative = crouch/squash). */
   bodyBounceY: number;
   /** Torso pitch degrees (negative = leaning forward bow). */
@@ -36,6 +40,31 @@ export interface FaceCueObservation {
   jawOpen: number;
   mouthFunnel: number;
   smileAvg: number;
+  eyeBlinkL?: number;
+  eyeBlinkR?: number;
+  browInnerUp?: number;
+  browDownAvg?: number;
+  frownAvg?: number;
+  cheekPuff?: number;
+  mouthPucker?: number;
+}
+
+export type SemanticFaceCueId = 'shocked' | 'surprised' | 'happy' | 'wink_L' | 'wink_R' | 'shy' | 'cry';
+export const FACE_CUE_LABELS: Record<SemanticFaceCueId, string> = {
+  shocked: '震惊', surprised: '惊喜', happy: '开心', wink_L: '左眼眨眼', wink_R: '右眼眨眼', shy: '害羞', cry: '哭泣',
+};
+const faceHold: Record<SemanticFaceCueId, number> = {
+  shocked: 250, surprised: 300, cry: 380, wink_L: 280, wink_R: 280, shy: 320, happy: 280,
+};
+function classifyFace(f: FaceCueObservation): SemanticFaceCueId | null {
+  if (f.eyeWideAvg > 0.52 && f.jawOpen > 0.50 && f.mouthFunnel > 0.35) return 'shocked';
+  if (f.eyeWideAvg > 0.48 && (f.browInnerUp ?? 0) > 0.42) return 'surprised';
+  if ((f.browDownAvg ?? 0) > 0.48 && (f.frownAvg ?? 0) > 0.36) return 'cry';
+  const l = f.eyeBlinkL ?? 0, r = f.eyeBlinkR ?? 0;
+  if (l > 0.62 && r < 0.25) return 'wink_L';
+  if (r > 0.62 && l < 0.25) return 'wink_R';
+  if ((f.cheekPuff ?? 0) > 0.45 || ((f.mouthPucker ?? 0) > 0.52 && f.jawOpen < 0.22)) return 'shy';
+  return f.smileAvg > 0.62 ? 'happy' : null;
 }
 
 export type SemanticGestureId =
@@ -44,6 +73,7 @@ export type SemanticGestureId =
   | 'both_heart'
   | 'both_cheer'
   | 'both_thumbsup'
+  | 'both_victory' | 'victory_L' | 'victory_R'
   | 'both_wave'
   | 'finger_heart_L'
   | 'finger_heart_R'
@@ -55,6 +85,10 @@ export type SemanticGestureId =
   | 'cheer_R';
 
 export interface GestureDecision {
+  faceCue: SemanticFaceCueId | null;
+  faceCueLabel: string | null;
+  facialChannels?: Partial<FacialValues>;
+  faceParamOverrides?: Partial<ParamValues>;
   gesture: SemanticGestureId | null;
   gestureLabel: string | null;
   /** Part visibility patch (only emitted when state changes or a trigger fires). */
@@ -68,6 +102,11 @@ export interface GestureDecision {
 }
 
 export interface GestureMachineOptions {
+  handsFresh?: boolean;
+  faceFresh?: boolean;
+  handsElapsedMs?: number;
+  faceElapsedMs?: number;
+  maxObservationGapMs?: number;
   autoGestureSwap: boolean;
   micLocked: boolean;
   /** Optional list of valid part IDs on the loaded rig so we only emit existing part patches. */
@@ -76,10 +115,24 @@ export interface GestureMachineOptions {
 
 const HOLD_DEBOUNCE_MS = 300;
 const COOLDOWN_MS = 450;
-const SHOCK_HOLD_MS = 250;
 const BOW_HOLD_MS = 250;
 
+export function gestureReleasePatch(micLocked: boolean, parts?: ReadonlySet<string>) {
+  const patch: Record<string, boolean> = {};
+  const put = (id: string, visible: boolean) => {
+    if (!parts || parts.has(id)) patch[id] = visible;
+  };
+  put('prop_floating_hearts_notes', false);
+  for (const id of parts ?? ['arm_both_onigiri', 'arm_both_heart', 'arm_both_heart_hollow', 'arm_both_heart_glow']) {
+    if (id.startsWith('arm_both_')) put(id, false);
+  }
+  put('arm_L_idle', true);
+  put(micLocked ? 'arm_R' : 'arm_R_idle', true);
+  return patch;
+}
+
 export const GESTURE_LABELS: Readonly<Record<SemanticGestureId, string>> = Object.freeze({
+  both_victory: '✌️✌️ 双手比耶', victory_L: '✌️ 左手比耶', victory_R: '✌️ 右手比耶',
   idle: '😌 待機放鬆',
   both_onigiri: '🍙 三角飯糰手勢',
   both_heart: '🫶 雙手空心大比心',
@@ -202,11 +255,24 @@ export function classifyTwoHandChestSign(
   return avgThumbDown > 0.22 ? 'both_heart' : 'both_onigiri';
 }
 
+export function isVictorySign(lm: readonly Vec3Landmark[]): boolean {
+  if (lm.length < 21) return false;
+  const scale = handScale(lm);
+  const reach = (i: number) => dist2D(lm[i], lm[0]);
+  return reach(8) > reach(6) + 0.28 * scale && reach(12) > reach(10) + 0.28 * scale &&
+    dist2D(lm[8], lm[12]) > 0.42 * scale && reach(16) < reach(14) && reach(20) < reach(18);
+}
+
 export function classifyHandsGesture(
   hands: readonly HandObservation[],
   shoulderY = 0.62
 ): SemanticGestureId | null {
   if (hands.length === 0) return null;
+
+  const victory = hands.filter(h => (h.gestureName === 'Victory' && h.gestureScore >= 0.60) ||
+    isVictorySign(h.landmarks));
+  if (victory.length >= 2) return 'both_victory';
+  if (victory.length) return victory[0].side === 'L' ? 'victory_L' : 'victory_R';
 
   // 1. Two-hand paired gestures take highest precedence
   if (hands.length >= 2) {
@@ -216,7 +282,7 @@ export function classifyHandsGesture(
     const bothRaised = hands.every((h) => h.landmarks.length >= 21 && h.landmarks[0].y < shoulderY - 0.04);
     const bothFistOrPalm = hands.every(
       (h) =>
-        (h.gestureName === 'Closed_Fist' || h.gestureName === 'Open_Palm' || h.gestureName === 'Victory') &&
+        (h.gestureName === 'Closed_Fist' || h.gestureName === 'Open_Palm') &&
         h.gestureScore >= 0.5
     );
     if (bothRaised && bothFistOrPalm) {
@@ -538,12 +604,19 @@ export function resolvePartVisibilityWithRules(
  */
 export class GestureStateMachine {
   private candidateGesture: SemanticGestureId | null = null;
-  private candidateSinceMs = 0;
+  private heldMs = 0;
+  private absentHandsMs = 0;
+  private reapply = false;
+  private handsAt = -Infinity;
+  private faceAt = -Infinity;
+  private faceCandidate: SemanticFaceCueId | null = null;
+  private faceCue: SemanticFaceCueId | null = null;
+  private faceHeldMs = 0;
+  private neutralMs = 0;
+  private handExpression: string | null = null;
   private committedGesture: SemanticGestureId | null = null;
   private lastCommitMs = -10000;
 
-  private shockSinceMs = 0;
-  private shockTriggered = false;
   private bowSinceMs = 0;
 
   private hatPopEnergy = 0;
@@ -554,11 +627,12 @@ export class GestureStateMachine {
 
   public reset(): void {
     this.candidateGesture = null;
-    this.candidateSinceMs = 0;
-    this.committedGesture = null;
+    this.committedGesture = this.faceCandidate = this.faceCue = null;
+    this.handExpression = null;
+    this.heldMs = this.absentHandsMs = this.faceHeldMs = this.neutralMs = 0;
+    this.handsAt = this.faceAt = -Infinity;
+    this.reapply = false;
     this.lastCommitMs = -10000;
-    this.shockSinceMs = 0;
-    this.shockTriggered = false;
     this.bowSinceMs = 0;
     this.hatPopEnergy = 0;
     this.hatTipProgress = 0;
@@ -572,6 +646,14 @@ export class GestureStateMachine {
     this.hatPopEnergy = Math.max(this.hatPopEnergy, Math.min(1.2, intensity));
   }
 
+  // Studio and Pet consume expressionId as a one-shot event. Stage also
+  // needs the current accent between commits to compose independent eyes.
+  get activeExpressionId() { return this.handExpression; }
+
+  public reconcileExternalOverride() {
+    this.reapply = true;
+  }
+
   public step(
     nowMs: number,
     dtSec: number,
@@ -580,9 +662,16 @@ export class GestureStateMachine {
     face: FaceCueObservation | null,
     options: GestureMachineOptions
   ): GestureDecision {
-    const dt = Math.max(0.004, Math.min(0.1, dtSec));
+    const dt = Math.max(0, Math.min(0.1, dtSec));
     const shoulderY = pose?.detected ? pose.shoulderY : 0.62;
-    const rawGesture = classifyHandsGesture(hands, shoulderY);
+    const fresh = options.handsFresh !== false;
+    const rawGesture = fresh ? classifyHandsGesture(hands, shoulderY) : this.candidateGesture;
+    // Alternating detector ticks still span the whole observation interval.
+    // A prolonged gap freezes evidence and starts a new timing baseline.
+    const maxGap = options.maxObservationGapMs ?? 450;
+    const elapsed = (at: number) => nowMs - at <= maxGap ? Math.max(0, nowMs - at) : 0;
+    if (!fresh && nowMs - this.handsAt > maxGap) this.handsAt = nowMs;
+    if ((!face || options.faceFresh === false) && nowMs - this.faceAt > maxGap) this.faceAt = nowMs;
 
     let partPatch: Record<string, boolean> | null = null;
     let expressionId: string | null = null;
@@ -597,31 +686,30 @@ export class GestureStateMachine {
 
     // 1. Alive Hat continuous spring / pop / bow tip dynamics (always active in both Mode 1 & Mode 3!)
     const bounceY = pose?.detected ? pose.bodyBounceY : 0;
-    const jumpVel = (bounceY - this.prevBounceY) / dt;
+    const jumpVel = (bounceY - this.prevBounceY) / Math.max(0.016, dt);
     this.prevBounceY = bounceY;
     if (jumpVel > 1.8 && bounceY > 0.25) {
       this.hatPopEnergy = Math.max(this.hatPopEnergy, Math.min(0.85, jumpVel * 0.22));
     }
 
-    // Shocked facial cue detection (wide eyes + open O mouth held 250ms)
-    const isShockCue =
-      face !== null &&
-      face.eyeWideAvg > 0.58 &&
-      face.jawOpen > 0.52 &&
-      face.mouthFunnel > 0.38;
-    if (isShockCue) {
-      if (this.shockSinceMs === 0) this.shockSinceMs = nowMs;
-      if (!this.shockTriggered && nowMs - this.shockSinceMs >= SHOCK_HOLD_MS) {
-        this.shockTriggered = true;
-        this.hatPopEnergy = 1.0;
-        if (options.autoGestureSwap) {
-          expressionId = 'shocked';
+    if (face && options.faceFresh !== false) {
+      const cue = classifyFace(face);
+      const delta = options.faceElapsedMs ?? elapsed(this.faceAt);
+      this.faceAt = Math.max(this.faceAt, nowMs);
+      this.faceHeldMs = cue === this.faceCandidate ? this.faceHeldMs + delta : 0;
+      this.neutralMs = cue === this.faceCue || this.faceCandidate === this.faceCue ? 0 : this.neutralMs + delta;
+      this.faceCandidate = cue;
+      if (cue && this.faceHeldMs >= faceHold[cue] && cue !== this.faceCue) {
+        this.faceCue = cue;
+        this.neutralMs = 0;
+        if (cue === 'shocked') {
+          this.triggerHatPop(1);
+          if (options.autoGestureSwap) expressionId = 'shocked';
         }
-      }
-    } else {
-      this.shockSinceMs = 0;
-      this.shockTriggered = false;
+      } else if (this.neutralMs >= 450) this.faceCue = null;
     }
+    const faceCue = this.faceCue;
+    const faceCueLabel = faceCue ? FACE_CUE_LABELS[faceCue] : null;
 
     // Gentleman bow hat-tip when torso pitches forward (< -6 deg) for 250ms
     const isBowing = pose !== null && pose.detected && pose.bodyPitchDeg < -6.0;
@@ -668,8 +756,10 @@ export class GestureStateMachine {
     // 3. Mode 3 short-circuit: no automatic gesture-driven swaps
     if (!options.autoGestureSwap) {
       this.candidateGesture = null;
-      this.candidateSinceMs = 0;
+      this.committedGesture = this.handExpression = null;
+      this.heldMs = this.absentHandsMs = 0;
       return {
+        faceCue, faceCueLabel,
         gesture: rawGesture,
         gestureLabel: rawGesture ? GESTURE_LABELS[rawGesture] : null,
         partPatch: null,
@@ -680,32 +770,46 @@ export class GestureStateMachine {
     }
 
     // 4. Mode 1: 300ms hold debounce + 450ms cooldown
-    if (rawGesture !== this.candidateGesture) {
+    let commit = rawGesture;
+    if (fresh) {
+      const delta = options.handsElapsedMs ?? elapsed(this.handsAt);
+      this.handsAt = Math.max(this.handsAt, nowMs);
+      const absent = !hands.length || rawGesture === 'idle';
+      this.absentHandsMs = absent && this.committedGesture && this.committedGesture !== 'idle'
+        ? this.absentHandsMs + delta : 0;
+      this.heldMs = rawGesture === this.candidateGesture ? this.heldMs + delta : 0;
       this.candidateGesture = rawGesture;
-      this.candidateSinceMs = rawGesture ? nowMs : 0;
+      if (absent) commit = this.absentHandsMs >= 1200 ? 'idle' : null;
     }
-
-    if (
-      rawGesture !== null &&
-      rawGesture !== this.committedGesture &&
-      this.candidateSinceMs > 0 &&
-      nowMs - this.candidateSinceMs >= HOLD_DEBOUNCE_MS &&
-      nowMs - this.lastCommitMs >= COOLDOWN_MS
-    ) {
+    if (fresh && commit && (commit === 'idle' || (this.reapply && commit === this.committedGesture) ||
+        (commit !== this.committedGesture && this.heldMs >= HOLD_DEBOUNCE_MS && nowMs - this.lastCommitMs >= COOLDOWN_MS))) {
       const prevCommitted = this.committedGesture;
-      this.committedGesture = rawGesture;
+      this.committedGesture = commit;
       this.lastCommitMs = nowMs;
+      this.reapply = false;
+      this.handExpression = null;
 
       // Clear floating hearts prop automatically when transitioning away from two-hand heart
       if (prevCommitted === 'both_heart' && rawGesture !== 'both_heart') {
         put('prop_floating_hearts_notes', false);
       }
 
-      switch (rawGesture) {
+      switch (commit) {
+        case 'victory_L':
+          put('arm_L', true);
+          break;
+        case 'victory_R':
+          if (!options.micLocked) put('arm_R_wave', true);
+          break;
+        case 'both_victory':
+          put('arm_L_cheer', true);
+          if (!options.micLocked) put('arm_R_cheer', true);
+          this.handExpression = 'surprised';
+          break;
         case 'both_onigiri':
           if (!options.micLocked && hasPart('arm_both_onigiri')) {
             put('arm_both_onigiri', true);
-            expressionId = 'surprised';
+            this.handExpression = 'surprised';
           }
           break;
         case 'both_heart':
@@ -713,43 +817,44 @@ export class GestureStateMachine {
             if (hasPart('arm_both_heart_hollow')) put('arm_both_heart_hollow', true);
             else if (hasPart('arm_both_heart')) put('arm_both_heart', true);
             put('prop_floating_hearts_notes', true);
-            expressionId = 'heart_eyes';
+            this.handExpression = 'heart_eyes';
           } else {
             put('arm_L_finger_heart', true);
-            expressionId = 'heart_eyes';
+            this.handExpression = 'heart_eyes';
           }
           break;
         case 'both_cheer':
           put('arm_L_cheer', true);
           if (!options.micLocked) put('arm_R_cheer', true);
-          expressionId = 'surprised';
+          this.handExpression = 'surprised';
           break;
         case 'both_thumbsup':
           put('arm_L_thumbsup', true);
           if (!options.micLocked) put('arm_R_thumbsup', true);
-          expressionId = 'happy';
+          this.handExpression = 'happy';
           break;
         case 'both_wave':
           put('arm_L', true);
           if (!options.micLocked) put('arm_R_wave', true);
-          expressionId = 'happy';
+          this.handExpression = 'happy';
           break;
         case 'finger_heart_L':
           put('arm_L_finger_heart', true);
-          expressionId = 'heart_eyes';
+          this.handExpression = 'heart_eyes';
           break;
         case 'finger_heart_R':
-          put('arm_L_finger_heart', true);
-          expressionId = 'heart_eyes';
+          if (!options.micLocked && hasPart('arm_R_finger_heart')) put('arm_R_finger_heart', true);
+          else put('arm_L_finger_heart', true);
+          this.handExpression = 'heart_eyes';
           break;
         case 'thumbsup_L':
           put('arm_L_thumbsup', true);
-          expressionId = 'happy';
+          this.handExpression = 'happy';
           break;
         case 'thumbsup_R':
           if (!options.micLocked) put('arm_R_thumbsup', true);
           else put('arm_L_thumbsup', true);
-          expressionId = 'happy';
+          this.handExpression = 'happy';
           break;
         case 'wave_L':
           put('arm_L', true);
@@ -765,11 +870,10 @@ export class GestureStateMachine {
           if (!options.micLocked) put('arm_R_cheer', true);
           break;
         case 'idle':
-          put('arm_L_idle', true);
-          if (!options.micLocked) put('arm_R_idle', true);
-          else put('arm_R', true);
+          partPatch = gestureReleasePatch(options.micLocked, options.availableParts);
           break;
       }
+      expressionId ??= this.handExpression;
     }
 
     // Always respect Mic Lock immediately if enabled
@@ -783,7 +887,38 @@ export class GestureStateMachine {
       if (Object.keys(finalPatch).length === 0) partPatch = null;
     }
 
+    const facialChannels: Partial<FacialValues> = {};
+    const faceParamOverrides: Partial<ParamValues> = {};
+    const wink = (side: 'L' | 'R') => {
+      faceParamOverrides[`ParamEye${side}Open`] = 0;
+      faceParamOverrides[`ParamEye${side}Smile`] = 0.85;
+      faceParamOverrides.ParamCheek = 0.68;
+    };
+    if (this.committedGesture === 'both_victory') {
+      Object.assign(faceParamOverrides, { ParamEyeLStarry: 1, ParamEyeRStarry: 1,
+        ParamEyeLSmile: 0.65, ParamEyeRSmile: 0.65, ParamCheek: 0.72 });
+    } else if (this.committedGesture === 'victory_L') wink('R');
+    else if (this.committedGesture === 'victory_R') wink('L');
+    switch (faceCue) {
+      case 'shocked': facialChannels.leftEye = facialChannels.rightEye = 'surprised'; break;
+      case 'surprised': facialChannels.leftEye = facialChannels.rightEye = 'starry'; break;
+      case 'cry':
+        facialChannels.leftEye = facialChannels.rightEye = 'cry';
+        facialChannels.mouth = 'cry_wavy';
+        break;
+      case 'wink_L': wink('L'); break;
+      case 'wink_R': wink('R'); break;
+      case 'shy':
+        facialChannels.mouth = 'pout';
+        Object.assign(faceParamOverrides, { ParamCheek: 0.8, ParamCheekPuff: 0.85 });
+        break;
+      case 'happy':
+        Object.assign(faceParamOverrides, { ParamEyeLSmile: 0.72, ParamEyeRSmile: 0.72,
+          ParamCheek: 0.7, ParamEyeStarry: 0.25 });
+        break;
+    }
     return {
+      faceCue, faceCueLabel, facialChannels, faceParamOverrides,
       gesture: this.committedGesture ?? rawGesture,
       gestureLabel: (this.committedGesture ?? rawGesture)
         ? GESTURE_LABELS[(this.committedGesture ?? rawGesture)!]

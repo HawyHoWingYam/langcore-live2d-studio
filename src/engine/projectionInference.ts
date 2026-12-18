@@ -10,8 +10,10 @@ export class ProjectionInference {
   private worker: Worker | null = null;
   private detector?: ProjectionDetector;
   private ready: Promise<void> | null = null;
-  private inFlight: { revision: number; at: number } | null = null;
+  calibrationGen = 0;
+  private inFlight: { calibrationGen: number; revision: number; at: number } | null = null;
   private configured = false;
+  private pendingCalibration?: 'reset-calibration' | 'calibrate';
   private newSource = true;
   private revision = 0;
   private dropped = 0;
@@ -56,14 +58,17 @@ export class ProjectionInference {
           // never release a newer frame or disable the current mapping.
           const matches = this.inFlight && data.revision === this.inFlight.revision &&
             data.at === this.inFlight.at;
+          const generation = this.inFlight?.calibrationGen;
           if (matches) this.inFlight = null;
+          if (matches && (generation !== this.calibrationGen ||
+              (data.calibrationGen ?? data.measurements?.calibrationGen ?? generation) !== generation)) return;
           if (data.revision !== undefined && data.revision !== this.revision) return;
           if (data.type === 'error') {
             if (data.at === undefined || matches) fail(data.reason);
             return;
           }
           if (!matches || !this.configured || !data.measurements) return;
-          this.onSample({ ...data.measurements, frameAt: data.at }, this.fps, this.dropped);
+          this.onSample({ ...data.measurements, frameAt: data.at, calibrationGen: generation }, this.fps, this.dropped);
           this.dropped = 0;
         }
       };
@@ -77,23 +82,30 @@ export class ProjectionInference {
     return pending;
   }
 
-  configure(config: FaceTrackingConfig) {
+  configure(config: FaceTrackingConfig, newSource = this.newSource, generation?: number) {
     if (!this.worker || this.cancel) throw new Error('Tracking is not ready');
     this.configured = false;
     this.since = performance.now();
     this.frames = this.fps = this.dropped = 0;
     this.lastTime = -1;
-    this.worker.postMessage({ type: 'configure', config, revision: ++this.revision, newSource: this.newSource });
+    this.calibrationGen = generation ?? (this.calibrationGen + Number(newSource));
+    this.worker.postMessage({ type: 'configure', config, revision: ++this.revision, newSource });
+    if (this.pendingCalibration) {
+      this.worker.postMessage({ type: this.pendingCalibration, revision: this.revision });
+      this.pendingCalibration = undefined;
+    }
     this.newSource = false;
     this.configured = true;
   }
 
+  get prepared() { return !!this.worker && !this.cancel; }
   get acceptingFrames() { return this.configured; }
   get freeForFrame() { return this.configured && this.inFlight === null; }
 
   // Called only by a manual rearm or a deliberate mapping change. A
   // healthy detector can still own a frame from the previous revision.
-  async reconfigure(config: FaceTrackingConfig, cpuOnly: boolean, expiredBefore: number) {
+  async reconfigure(config: FaceTrackingConfig, cpuOnly: boolean, expiredBefore: number,
+    latest?: () => { config: FaceTrackingConfig; generation: number }) {
     const expired = this.inFlight && this.inFlight.at <= expiredBefore;
     if (expired) this.dispose();
     if (expired || this.cancel) {
@@ -103,18 +115,26 @@ export class ProjectionInference {
       await this.prepare(cpuOnly);
       if (revision !== this.revision) return;
     }
-    this.configure(config);
+    // A surviving peer can change mapping or calibration during compilation.
+    const current = latest?.();
+    this.configure(current?.config ?? config, this.newSource, current?.generation);
   }
 
   resetCalibration() {
+    this.calibrationGen++;
     if (this.configured) this.worker?.postMessage({ type: 'reset-calibration', revision: this.revision });
+    else this.pendingCalibration = 'reset-calibration';
   }
 
-  calibrate() {
-    if (this.configured) this.worker?.postMessage({ type: 'calibrate', revision: this.revision });
+  calibrate(applyNeutral = true) {
+    this.calibrationGen++;
+    if (applyNeutral && this.configured) this.worker?.postMessage({ type: 'calibrate', revision: this.revision });
+    else if (applyNeutral) this.pendingCalibration = 'calibrate';
   }
 
-  process(video: HTMLVideoElement, missed: number, headRegion?: HeadRegion) {
+  process(video: HTMLVideoElement, missed: number, region?: HeadRegion | boolean, wantOverlayLandmarks = false) {
+    const headRegion = typeof region === 'boolean' ? undefined : region;
+    if (typeof region === 'boolean') wantOverlayLandmarks = region;
     if (!this.worker || !this.configured || video.readyState < 2 || video.currentTime === this.lastTime) return;
     this.lastTime = video.currentTime;
     const at = performance.now();
@@ -130,9 +150,10 @@ export class ProjectionInference {
       return;
     }
     const frame = new VideoFrame(video, { timestamp: Math.round(at * 1000) });
-    this.inFlight = { revision: this.revision, at };
+    this.inFlight = { revision: this.revision, at, calibrationGen: this.calibrationGen };
     try {
-      this.worker.postMessage({ type: 'frame', revision: this.revision, at, frame, headRegion }, [frame]);
+      this.worker.postMessage({ type: 'frame', revision: this.revision, at, frame, headRegion,
+        wantOverlayLandmarks, calibrationGen: this.calibrationGen }, [frame]);
     } catch (error) {
       frame.close();
       this.inFlight = null;
@@ -142,6 +163,7 @@ export class ProjectionInference {
 
   stop() {
     ++this.revision;
+    this.pendingCalibration = undefined;
     this.configured = false;
     this.newSource = true;
     // Reuse warm, idle models only. A stuck initialization or transferred
@@ -172,6 +194,9 @@ export class ProjectionInference {
 // hand worker on larger machines allows one inference every third tick
 // without queuing behind a slow result or driving all models at 30 Hz.
 export class ParallelProjectionInference {
+  calibrationGen = 0;
+  private mapping!: FaceTrackingConfig;
+  private newSource = true;
   private face: ProjectionInference;
   private hand: ProjectionInference;
   private pose: ProjectionInference;
@@ -192,6 +217,7 @@ export class ParallelProjectionInference {
     onSample: (sample: Observation, fps: number, missed: number) => void,
   ) {
     const slot = (detector: ProjectionDetector) => new ProjectionInference(onFailure, (sample, fps, missed) => {
+      if (sample.calibrationGen !== this.calibrationGen) return;
       if (detector === 'face') this.fps = fps;
       // Results from different hand graphs can complete in reverse order.
       // Carry the discarded permit to the next reportable detector result.
@@ -235,9 +261,13 @@ export class ParallelProjectionInference {
     if (generation !== this.preparation) throw new Error('Tracking preparation cancelled');
   }
 
-  configure(config: FaceTrackingConfig) {
-    for (const detector of this.detectors) detector.configure(config);
+  configure(config: FaceTrackingConfig, newSource = this.newSource) {
+    if (newSource) this.calibrationGen++;
+    this.newSource = false;
     this.setMapping(config);
+    for (const detector of this.detectors) {
+      if (detector.prepared) detector.configure(this.mapping, newSource, this.calibrationGen);
+    }
   }
 
   get acceptingFrames() {
@@ -247,10 +277,12 @@ export class ParallelProjectionInference {
 
   async reconfigure(config: FaceTrackingConfig, cpuOnly: boolean, expiredBefore: number) {
     this.setMapping(config);
-    await Promise.all(this.detectors.map(slot => slot.reconfigure(config, cpuOnly, expiredBefore)));
+    const latest = () => ({ config: this.mapping, generation: this.calibrationGen });
+    await Promise.all(this.detectors.map(slot => slot.reconfigure(config, cpuOnly, expiredBefore, latest)));
   }
 
   private setMapping(config: FaceTrackingConfig) {
+    this.mapping = { ...config };
     this.headGuide.reset();
     this.body = config.enablePoseTracking;
     this.guideFullBody = this.body && config.poseMode === 'full';
@@ -261,38 +293,43 @@ export class ParallelProjectionInference {
   }
 
   resetCalibration() {
+    this.calibrationGen++;
     this.headGuide.reset();
     for (const slot of this.detectors) slot.resetCalibration();
   }
 
   calibrate() {
-    this.face.calibrate();
-    if (this.body) this.pose.calibrate();
+    this.calibrationGen++;
+    this.headGuide.reset();
+    for (const slot of this.detectors) {
+      slot.calibrate(slot === this.face || (this.body && slot === this.pose));
+    }
   }
 
-  process(video: HTMLVideoElement, missed: number) {
+  process(video: HTMLVideoElement, missed: number, wantOverlayLandmarks = false) {
     if (video.readyState < 2 || video.currentTime === this.lastTime) return;
     this.lastTime = video.currentTime;
-    this.face.process(video, missed, this.headGuide.current(performance.now()));
+    this.face.process(video, missed, this.headGuide.current(performance.now()), wantOverlayLandmarks);
     if (!this.body) return;
     if (!this.usePair) {
-      (this.turn++ % 2 ? this.hand : this.pose).process(video, 0);
+      (this.turn++ % 2 ? this.hand : this.pose).process(video, 0, wantOverlayLandmarks);
     } else {
       const t = this.turn++ % 6;
-      if (!(t % 2)) this.pose.process(video, 0);
+      if (!(t % 2)) this.pose.process(video, 0, wantOverlayLandmarks);
       if (t === 1 || t === 4) {
         // Keep the same one-in-three cadence. Borrow the idle graph only
         // on a scheduled hand tick. Never enqueue a frame or send it twice.
         const preferred = t === 1 ? this.hand : this.paired;
         const alternate = t === 1 ? this.paired : this.hand;
-        if (preferred.freeForFrame) preferred.process(video, 0);
-        else if (alternate.freeForFrame) alternate.process(video, 0);
+        if (preferred.freeForFrame) preferred.process(video, 0, wantOverlayLandmarks);
+        else if (alternate.freeForFrame) alternate.process(video, 0, wantOverlayLandmarks);
         else if (preferred.acceptingFrames || alternate.acceptingFrames) this.handDrops++;
       }
     }
   }
 
   stop() {
+    this.newSource = true;
     ++this.preparation;
     this.headGuide.reset();
     this.face.stop();
@@ -304,6 +341,7 @@ export class ParallelProjectionInference {
   }
 
   dispose() {
+    this.newSource = true;
     ++this.preparation;
     this.headGuide.reset();
     this.face.dispose();

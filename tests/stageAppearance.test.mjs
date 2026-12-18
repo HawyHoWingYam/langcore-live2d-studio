@@ -42,7 +42,7 @@ test('chewing is confined to an explicit silent cue. A real output retains contr
   assert.equal(a.pose.ParamMouthOpenY, 0);
 });
 
-test('automatic broad expressions settle, explicit eyes survive sunglasses, mouth replacements stay off', () => {
+test('automatic broad expressions settle, explicit eyes survive sunglasses, independent cry mouth follows the expression', () => {
   const a = actor();
   let displayed;
   const stage = new StageAppearance(props, { style: {} }, parts => { displayed = parts; });
@@ -51,7 +51,7 @@ test('automatic broad expressions settle, explicit eyes survive sunglasses, mout
   const first = a.sample(60, 0.016);
   stage.prepare(first.params, 0.75, first.expressionParts);
   assert.ok(displayed.eye_L_alt_cry.visible);
-  assert.ok(!displayed.mouth_alt_cry_wavy.visible);
+  assert.ok(displayed.mouth_alt_cry_wavy.visible);
   stage.show({ prop_party_shades: true });
   assert.ok(!displayed.eye_L_alt_cry.visible && !displayed.eye_R_iris.visible);
   stage.show({ prop_party_shades: false });
@@ -90,7 +90,10 @@ test('camera takeover frees eyes and both wrists without restoring a stale costu
   stage.track(true, false);
   assert.ok(!stage.parts.prop_party_shades.visible && stage.parts.arm_both_heart_glow.visible);
   stage.track(true, true);
+  assert.ok(!stage.parts.arm_both_heart_glow.visible);
   stage.show(pose);
+  assert.ok(stage.parts.arm_both_heart_glow.visible);
+  stage.show({ arm_both_heart_glow: false });
   stage.track(false, false);
   assert.ok(!stage.parts.arm_both_heart_glow.visible && !stage.parts.prop_party_shades.visible);
   assert.ok(stage.parts.arm_L.visible && stage.parts.arm_R.visible);
@@ -780,4 +783,56 @@ test('pose tags invalidate the rig hash while untagged rigs retain their legacy 
   assert.notEqual(idle, '9182b75d');
   arm.poseTag = 'wave';
   assert.notEqual(hash(), idle);
+});
+
+test('director patches cannot disable the parameter-driven closed eye layers', () => {
+  const stage = new StageAppearance(props, { style: {} }, () => {});
+  stage.load(rig());
+  stage.show({ eye_L_closed: false, eye_R_closed: false, arm_L_cheer: true });
+  assert.ok(stage.parts.eye_L_closed.visible && stage.parts.eye_R_closed.visible);
+  assert.ok(stage.parts.arm_L_cheer.visible);
+});
+
+test('paired arms suspend only hand props and restore them with explicit arm choices', () => {
+  const stage = new StageAppearance(props, { style: {} }, () => {});
+  stage.load(rig());
+  stage.track(true, true);
+  stage.show({ prop_glowstick_L: true, prop_glowstick_R: true, prop_floating_hearts_notes: true });
+  stage.show({ arm_both_onigiri: true });
+  const frame = { ...createDefaultParams(), ParamArmL: 1, ParamArmR: 1 };
+  stage.prepare(frame, 1);
+  assert.deepEqual([frame.ParamArmL, frame.ParamArmR], [0, 0]);
+  assert.ok(!stage.parts.prop_glowstick_L.visible && !stage.parts.prop_glowstick_R.visible);
+  assert.ok(stage.parts.prop_floating_hearts_notes.visible);
+  stage.show({ prop_glowstick_L: false });
+  stage.show({ arm_R_wave: true });
+  assert.ok(stage.parts.arm_R_wave.visible && stage.parts.prop_glowstick_R.visible);
+  assert.ok(!stage.parts.prop_glowstick_L.visible);
+  stage.show({ arm_both_heart_hollow: true });
+  stage.show({ prop_glowstick_L: true });
+  assert.ok(stage.parts.prop_glowstick_R.visible && !stage.parts.arm_both_heart_hollow.visible);
+});
+
+test('only the active alt eye moves its blush and starry invalidates the reused frame independently', async t => {
+  const { part, stage, engine, Live2DPhysicsEngine } = await geometry(t);
+  const physics = new Live2DPhysicsEngine();
+  const p = createDefaultParams();
+  const render = patch => {
+    const frame = physics.update(.016, p, stagePhysics, false);
+    stage.prepare(frame, .75, patch);
+    engine.render(frame, stageView);
+    return frame;
+  };
+  render();
+  const x = side => meshBounds(part('blush_' + side)).minX;
+  const left = x('L'), right = x('R');
+  p.ParamEyeRStarry = 1;
+  render({ eye_L_alt_heart: true });
+  assert.ok(Math.abs(x('L') - left) > 5);
+  assert.ok(Math.abs(x('R') - right) < .1);
+  assert.ok(engine.shouldDeformFrame(p));
+  assert.equal(engine.lastEyeRStarry, 1);
+  delete p.ParamEyeRStarry;
+  assert.equal(render().ParamEyeRStarry, undefined);
+  assert.equal(engine.lastEyeRStarry, 0);
 });

@@ -4,8 +4,9 @@ import {
   type ParamValues,
   type ParamId,
 } from '../types/live2d.ts';
-import { FullBodyMocapTracker, hasAspectRatioChanged, type FullBodyStepResult } from './fullBodyMocap.ts';
+import { FullBodyMocapTracker, hasAspectRatioChanged, type FullBodyStepResult, type OverlayLandmarksSnapshot } from './fullBodyMocap.ts';
 
+import { gestureReleasePatch, GestureStateMachine, type GestureDecision, type HandObservation, type PoseObservation } from './gestureStateMachine.ts';
 import { ProjectionInference, ParallelProjectionInference } from './projectionInference.ts';
 import { usesCamera, type StageMode } from './stagePerformance.ts';
 import { StageCameraPreview, type PreviewFramePayload } from './stageCameraPreview.ts';
@@ -31,6 +32,9 @@ export class StageObservations {
   // Allow normal interleaving when a hand is first seen. After a loss,
   // reject arm poses captured before this side returned to the image.
   private armValidFrom = { leftHand: -Infinity, rightHand: -Infinity };
+  private poseArmAt = { L: -Infinity, R: -Infinity };
+  private handAt = { L: -Infinity, R: -Infinity };
+  private reference?: { at: number; pose: PoseObservation };
   private shoulders?: { at: number; lift: number; roll: number };
   private stepAt = -Infinity;
   private stepLeft = false;
@@ -81,8 +85,9 @@ export class StageObservations {
     if (key === 'face' || key === 'pose') this.firstCheck[key] ??= at;
     if (key === 'leftHand' || key === 'rightHand') {
       const previous = this.seen[key];
-      if (!valid) this.armValidFrom[key] = Infinity;
-      else if (this.armValidFrom[key] === Infinity || (previous !== undefined && at - previous > STALE_MS)) {
+      if (!valid) {
+        if (this.present.has(key)) this.armValidFrom[key] = at;
+      } else if ((!this.present.has(key) && this.armValidFrom[key] !== -Infinity) || (previous !== undefined && at - previous > STALE_MS)) {
         this.armValidFrom[key] = at;
       }
     }
@@ -176,16 +181,43 @@ export class StageObservations {
     return { ...this.held, [this.stepLeft ? 'ParamLegL' : 'ParamLegR']: lift };
   }
 
+  resetArms() {
+    this.poseArmAt.L = this.poseArmAt.R = this.handAt.L = this.handAt.R = -Infinity;
+    this.armValidFrom.leftHand = this.armValidFrom.rightHand = -Infinity;
+    this.reference = undefined;
+  }
+
+  faceFresh(now: number) {
+    return this.fresh('face', now) && !this.blocked.has('face') && !this.blocked.has('frame');
+  }
+
+  private followHand(hand: HandObservation, at: number) {
+    const side = hand.side;
+    const wrist = hand.landmarks[0];
+    if (!Number.isFinite(wrist?.y) || !Number.isFinite(wrist?.x) || at <= this.poseArmAt[side]) return;
+    const ref = this.reference && Math.abs(at - this.reference.at) <= STALE_MS ? this.reference.pose : undefined;
+    const y = (side === 'L' ? ref?.shoulderYLeft : ref?.shoulderYRight) ?? ref?.shoulderY ?? 0.60;
+    const span = Math.max(0.08, ref?.shoulderSpanNorm ?? 0.28);
+    const raise = Math.max(-1, Math.min(1, (y - wrist.y) / (span * 1.25)));
+    if (!Number.isFinite(raise)) return;
+    const key = `ParamArm${side}` as const;
+    const previous = this.held[key];
+    this.held[key] = previous !== undefined && at - this.handAt[side] <= STALE_MS
+      ? previous * 0.25 + raise * 0.75 : raise;
+    this.handAt[side] = at;
+  }
+
   record(measurements: FreshMeasurements, fps: number, now: number, missed = 0) {
     const m = measurements;
-    if (m.recalibrateRequired && m.frameAt >= this.calibratedAt) this.markRecalibrationRequired();
+    if (m.frameAt < this.calibratedAt) return;
     this.checkLatch(now);
     const group = m.detector ?? 'all';
-    if (m.delegates) this.setDelegates(m.delegates);
     if (!Number.isFinite(m.frameAt) || m.frameAt <= this.accepted[group]) return;
     this.accepted[group] = m.frameAt;
     this.dropped += Math.max(0, missed);
     if (now - m.frameAt > STALE_MS) { this.dropped++; return; }
+    if (m.recalibrateRequired) this.markRecalibrationRequired();
+    if (m.delegates) this.setDelegates(m.delegates);
     this.fps = fps;
     const includesFace = group === 'all' || group === 'face';
     if (includesFace) this.samples.face++;
@@ -202,10 +234,19 @@ export class StageObservations {
       this.sampleStart = now;
     }
     if (m.frameAt > (this.seen.frame ?? -1)) this.observe('frame', true, m.frameAt);
-    if (includesFace) this.observe('face', m.face, m.frameAt);
-    if ((group === 'all' || group === 'hand') && m.hands !== undefined) {
-      this.observe('leftHand', m.hands.includes('L'), m.frameAt);
-      this.observe('rightHand', m.hands.includes('R'), m.frameAt);
+    if (includesFace) {
+      this.observe('face', m.face, m.frameAt);
+      if (m.face && !this.blocked.has('face') && !this.blocked.has('frame')) {
+        // A partial fresh face must not renew ownership of an older blink or jaw.
+        for (const key of Object.keys(this.held) as ParamId[]) {
+          if (/^Param(Eye[LR]Open|Mouth|CheekPuff)/.test(key) && !Number.isFinite(m.params[key])) delete this.held[key];
+        }
+      }
+    }
+    const hands = m.hands ?? m.handObservations?.map(h => h.side);
+    if ((group === 'all' || group === 'hand') && hands !== undefined) {
+      this.observe('leftHand', hands.includes('L'), m.frameAt);
+      this.observe('rightHand', hands.includes('R'), m.frameAt);
     }
     const includesPose = group === 'all' || group === 'pose';
     if (includesPose && m.pose !== undefined) {
@@ -219,17 +260,24 @@ export class StageObservations {
     if (this.blocked.has('frame')) return;
     for (const key of Object.keys(m.params) as ParamId[]) {
       const val = m.params[key];
-      // No camera or raw microphone may drive the mouth on an external bus.
-      if (!Number.isFinite(val) || /^Param(Mouth|Hat)/.test(key)) continue;
+      if (!Number.isFinite(val)) continue;
       const body = /^Param(Body|Leg|Arm)/.test(key);
       if (body) {
         if (!includesPose || this.mode === 'face' || !m.pose || this.blocked.has('pose')) continue;
         if (this.mode !== 'full' && key.startsWith('ParamLeg')) continue;
-        if (key === 'ParamArmL' && (!this.fresh('leftHand', now) || m.frameAt < this.armValidFrom.leftHand)) continue;
-        if (key === 'ParamArmR' && (!this.fresh('rightHand', now) || m.frameAt < this.armValidFrom.rightHand)) continue;
-      } else if (!includesFace || !m.face || this.blocked.has('face')) continue;
+        if (key === 'ParamArmL' || key === 'ParamArmR') {
+          const side = key === 'ParamArmL' ? 'L' : 'R';
+          const from = this.armValidFrom[side === 'L' ? 'leftHand' : 'rightHand'];
+          if (m.frameAt < from || m.frameAt < this.handAt[side]) continue;
+          this.poseArmAt[side] = m.frameAt;
+        }
+      } else if (!key.startsWith('ParamHat') && (!includesFace || !m.face || this.blocked.has('face'))) continue;
       this.held[key] = val;
     }
+    const body = this.mode !== 'face' && !this.blocked.has('pose');
+    if (body && includesPose && m.poseObservation?.detected) this.reference = { at: m.frameAt, pose: m.poseObservation };
+    if (body && (group === 'all' || group === 'hand') && m.handObservations) for (const hand of m.handObservations) this.followHand(hand, m.frameAt);
+    return { face: includesFace && !this.blocked.has('face'), body };
   }
 
   status(now: number) {
@@ -267,7 +315,11 @@ export class StageObservations {
   }
 }
 
+export interface StageCameraGestureSnapshot extends GestureDecision { at: number }
+
 export interface CameraCommand {
+  autoGestureSwap?: boolean;
+  micLocked?: boolean;
   startCamera?: boolean;
   stopCamera?: boolean;
   deviceId?: string;
@@ -275,12 +327,28 @@ export interface CameraCommand {
   calibrate?: boolean;
 }
 
-export type CameraReport = (status: string, detail?: string, tracking?: ReturnType<StageObservations['status']>) => void;
+export type CameraReport = (status: string, detail?: string, tracking?: ReturnType<StageCamera['trackingSnapshot']>) => void;
 
 // The caller must supply an explicit user command. Unlike Studio's local
 // preview, no persisted state or camera reconnect may initiate capture.
 export class StageCamera {
   private preview: StageCameraPreview;
+  private autoGestureSwap = true;
+  private micLocked = false;
+  private mirrored = true;
+  private calibrationGen = 0;
+  private calibrationCutoffAt = -Infinity;
+  private gestureMachine = new GestureStateMachine();
+  private gesture: StageCameraGestureSnapshot | null = null;
+  private gestureParts: 'active' | 'release' | null = null;
+  private availableParts?: ReadonlySet<string>;
+  private wrists = new Map<string, { x: number; at: number }>();
+  private hands: readonly HandObservation[] = [];
+  private pose: PoseObservation | null = null;
+  private handsAt = -Infinity;
+  private faceAt = -Infinity;
+  private poseAt = -Infinity;
+  private overlay: OverlayLandmarksSnapshot = {};
   private videoSize: { width: number; height: number } | null = null;
   private recalibratePending = false;
   private tracker = new FullBodyMocapTracker();
@@ -314,7 +382,7 @@ export class StageCamera {
       const Inference = parallel ? ParallelProjectionInference : ProjectionInference;
       this.inference = new Inference(
         reason => { if (this.pending || this.tracker.isRunning()) this.fault(reason); },
-        (sample, fps, dropped) => this.data?.record(sample, fps, performance.now(), dropped),
+        (sample, fps, dropped) => this.accept(sample, fps, dropped),
       );
     }
   }
@@ -344,8 +412,105 @@ export class StageCamera {
     }
   }
 
-  setPreview(enabled: boolean, token = '') {
-    this.preview.configure(enabled, token);
+  setPreview(enabled: boolean, token = '', previewMode?: unknown) {
+    this.preview.configure(enabled, token, previewMode);
+    if (!this.preview.isActive()) this.overlay = {};
+  }
+
+  setAvailableParts(parts: ReadonlySet<string>) {
+    this.availableParts = parts;
+  }
+
+  reconcileGestureOverride() {
+    this.gestureMachine.reconcileExternalOverride();
+  }
+
+  private resetCoordination() {
+    this.calibrationGen = this.inference?.calibrationGen ?? this.calibrationGen + 1;
+    this.calibrationCutoffAt = performance.now();
+    this.wrists.clear();
+    this.gestureMachine.reset();
+    this.gesture = null;
+    this.hands = [];
+    this.pose = null;
+    this.overlay = {};
+    this.faceAt = this.handsAt = this.poseAt = -Infinity;
+    this.data?.resetArms();
+  }
+
+  trackingSnapshot() {
+    return {
+      mode: this.mode, active: this.tracker.isRunning(), ...this.data?.status(performance.now()),
+      activeGesture: this.gesture?.gesture ?? null, activeGestureLabel: this.gesture?.gestureLabel ?? null,
+      activeFaceCue: this.gesture?.faceCue ?? null, activeFaceCueLabel: this.gesture?.faceCueLabel ?? null,
+      autoGestureSwap: this.autoGestureSwap, micLocked: this.micLocked, previewMode: this.preview.getPreviewMode(),
+    };
+  }
+
+  private accept(m: FreshMeasurements, fps: number, missed: number) {
+    const at = m.frameAt;
+    if (!this.data || at < this.calibrationCutoffAt ||
+        (m.calibrationGen !== undefined && m.calibrationGen !== this.calibrationGen)) return;
+    const accepted = this.data.record(m, fps, performance.now(), missed);
+    if (!accepted || (!accepted.face && !accepted.body)) return;
+    const observed = accepted.body && (!m.detector || m.detector === 'hand') ? m.handObservations : undefined;
+    const face = accepted.face && m.face ? m.faceCue : null;
+    const elapsed = (prev: number) => at - prev <= STALE_MS ? Math.max(0, at - prev) : 0;
+    const handsElapsedMs = elapsed(this.handsAt);
+    const faceElapsedMs = elapsed(this.faceAt);
+    if (observed) {
+      this.hands = observed.map(hand => {
+        const x = hand.landmarks[0]?.x;
+        const prev = this.wrists.get(hand.side);
+        const dt = prev && elapsed(prev.at);
+        const wristVelX = prev && dt ? (x - prev.x) * 1000 / Math.max(16, dt) : 0;
+        return { ...hand, wristVelX };
+      });
+      this.wrists.clear();
+      for (const h of observed) if (Number.isFinite(h.landmarks[0]?.x))
+        this.wrists.set(h.side, { x: h.landmarks[0].x, at });
+      this.handsAt = at;
+    }
+    if (accepted.face) this.faceAt = face ? at : -Infinity;
+    if (accepted.body && (!m.detector || m.detector === 'pose') && m.poseObservation !== undefined) {
+      this.pose = m.poseObservation;
+      this.poseAt = at;
+    }
+    if (this.preview.isActive() && m.overlayLandmarks) {
+      const o = m.overlayLandmarks;
+      if (accepted.face) Object.assign(this.overlay, { face: o.face, faceAt: at });
+      if (observed) Object.assign(this.overlay, { hands: o.hands, handsAt: at });
+      if (accepted.body && m.pose !== undefined) Object.assign(this.overlay, { pose: o.pose, poseAt: at });
+    }
+    const now = Math.max(this.gesture?.at ?? at, at);
+    const dt = (now - (this.gesture?.at ?? now)) / 1000;
+    const decision = this.gestureMachine.step(now, dt, this.hands,
+      now - this.poseAt <= STALE_MS ? this.pose : null, face ?? null, {
+        autoGestureSwap: this.autoGestureSwap, micLocked: this.micLocked, availableParts: this.availableParts,
+        handsFresh: !!observed, faceFresh: !!face, handsElapsedMs, faceElapsedMs,
+      });
+    // A parallel graph may finish between the commit and the next render.
+    if (decision.partPatch && decision.gesture !== 'idle') this.gestureParts = 'active';
+    this.gesture = {
+      ...decision, at: now, partPatch: decision.partPatch ?? this.gesture?.partPatch ?? null,
+      expressionId: decision.expressionId ?? this.gestureMachine.activeExpressionId,
+    };
+  }
+
+  sampleGestures(): StageCameraGestureSnapshot | null {
+    const snapshot = this.gesture;
+    if (snapshot?.partPatch) {
+      this.gesture = { ...snapshot, partPatch: null };
+      if (snapshot.gesture === 'idle') this.gestureParts = null;
+    } else if (this.gestureParts === 'release') {
+      this.gestureParts = null;
+      return {
+        at: performance.now(), faceCue: null, faceCueLabel: null, gestureLabel: null, gesture: 'idle',
+        expressionId: null, paramOverrides: {}, danceModeActive: false,
+        partPatch: gestureReleasePatch(this.micLocked, this.availableParts),
+      };
+    }
+    return snapshot;
   }
 
   stop(retain = false) {
@@ -363,6 +528,8 @@ export class StageCamera {
     this.pending = null;
     this.data?.resetSteps();
     this.inference?.stop();
+    this.resetCoordination();
+    this.gestureParts = null;
     this.tracker.stop();
     if (!retain) {
       this.videoSize = null;
@@ -378,11 +545,21 @@ export class StageCamera {
     if (reason === 'camera-start-timeout' || reason === 'tracking-error') this.inference?.dispose();
     this.stop(true);
     this.faulted = true;
-    this.report('camera-error', reason, this.data?.status(performance.now()));
+    this.report('camera-error', reason, this.data ? this.trackingSnapshot() : undefined);
   }
 
   async configure(mode: StageMode, command: CameraCommand) {
     const changed = mode !== this.mode;
+    const mirrorChanged = typeof command.mirrored === 'boolean' && command.mirrored !== this.mirrored;
+    const swap = this.autoGestureSwap, lock = this.micLocked;
+    if (typeof command.autoGestureSwap === 'boolean') this.autoGestureSwap = command.autoGestureSwap;
+    if (typeof command.micLocked === 'boolean') this.micLocked = command.micLocked;
+    if (typeof command.mirrored === 'boolean') this.mirrored = command.mirrored;
+    Object.assign(this.cfg, { mirror: this.mirrored, autoGestureSwap: this.autoGestureSwap, micLocked: this.micLocked });
+    const gestureChanged = swap !== this.autoGestureSwap || lock !== this.micLocked;
+    // Keep the release across mapping resets and intervening detector results.
+    if (this.gestureParts && (gestureChanged || mirrorChanged || changed)) this.gestureParts = 'release';
+    if (gestureChanged) this.resetCoordination();
     this.mode = mode;
     if (!usesCamera(mode) || command.stopCamera) {
       this.stop();
@@ -398,22 +575,32 @@ export class StageCamera {
           this.data.resetSteps();
           if (this.inference) this.inference.calibrate();
           else this.tracker.calibrateNeutral();
+          this.resetCoordination();
           const pending = this.recalibratePending || state.recalibrateRequired;
           this.recalibratePending = false;
           this.data.clearRecalibrationRequired(performance.now());
-          if (pending) this.report('tracking', undefined, this.data.status(performance.now()));
+          if (pending) this.report('tracking', undefined, this.trackingSnapshot());
         } catch { return this.fault('tracking-error'); }
       }
       else this.report('tracking', undefined, {
-        ...state, warning: ['calibration-unavailable', state.warning].filter(Boolean).join(','),
+        ...this.trackingSnapshot(), warning: ['calibration-unavailable', state.warning].filter(Boolean).join(','),
       });
     }
-    if (command.startCamera !== true && !changed) return;
+    if (command.startCamera !== true && !changed) {
+      if (mirrorChanged) {
+        try {
+          if (this.inference?.acceptingFrames) this.inference.configure(this.cfg, false);
+          else if (!this.inference && this.tracker.isRunning()) this.tracker.resetProjectionMode(this.cfg.poseMode, mode !== 'face');
+          this.resetCoordination();
+        } catch { this.fault('tracking-error'); }
+      }
+      return;
+    }
     const faceOnly = mode === 'face';
     this.cfg = createDefaultTrackingConfig({
       mode: 'webcam', poseMode: mode === 'full' ? 'full' : 'upper',
-      mirror: command.mirrored !== false, enableHandTracking: !faceOnly, enablePoseTracking: !faceOnly,
-      micLocked: true, autoGestureSwap: false, audioLipSync: false, showLandmarks: false,
+      mirror: this.mirrored, enableHandTracking: !faceOnly, enablePoseTracking: !faceOnly,
+      micLocked: this.micLocked, autoGestureSwap: this.autoGestureSwap, audioLipSync: false, showLandmarks: false,
     });
     // An explicit reconnect without an ID selects the system default, even
     // when the previous stream was pinned to a named camera.
@@ -426,6 +613,7 @@ export class StageCamera {
     }
     const restart = command.startCamera && this.data?.status(performance.now()).rearm.includes('frame');
     if (!restart && !this.pending && this.tracker.isRunning() && requestedDevice === this.deviceId) {
+      this.resetCoordination();
       const preserveRecalibrate = this.recalibratePending || Boolean(this.data?.status(performance.now()).recalibrateRequired);
       this.recalibratePending = preserveRecalibrate;
       const epoch = this.epoch;
@@ -447,6 +635,7 @@ export class StageCamera {
           }, START_TIMEOUT_MS);
           await ready;
           if (!current()) return;
+          this.calibrationGen = this.inference.calibrationGen;
           if (this.startupTimer !== null) clearTimeout(this.startupTimer);
           this.startupTimer = null;
           if (this.data) this.data.modelsReady(performance.now());
@@ -514,6 +703,7 @@ export class StageCamera {
       if (this.startupTimer !== null) clearTimeout(this.startupTimer);
       this.startupTimer = null;
       this.pending = null;
+      this.resetCoordination();
       this.data = new StageObservations(this.mode, performance.now(), false, this.cpuOnly ? 'CPU' : 'GPU');
       this.checkVideoAspect();
       this.video.addEventListener?.('resize', this.checkVideoAspect);
@@ -534,7 +724,7 @@ export class StageCamera {
         this.nextVideoFrame = this.video.requestVideoFrameCallback(detect);
       }
       this.reportTimer = setInterval(() => {
-        if (epoch === this.epoch && this.data) this.report('tracking', undefined, this.data.status(performance.now()));
+        if (epoch === this.epoch && this.data) this.report('tracking', undefined, this.trackingSnapshot());
       }, 250);
     } catch (err) {
       if (epoch === this.epoch) this.fault(err instanceof Error ? err.name : 'camera-start-failed');
@@ -554,28 +744,36 @@ export class StageCamera {
     this.recalibratePending = true;
     if (this.inference) this.inference.resetCalibration();
     else this.tracker.invalidateCalibration(true);
+    this.resetCoordination();
     if (this.data) {
       this.data.markRecalibrationRequired();
-      this.report('tracking', undefined, this.data.status(performance.now()));
+      this.report('tracking', undefined, this.trackingSnapshot());
     }
   };
 
   private measure(missed: number) {
     if (this.data && this.tracker.isRunning()) {
       this.checkVideoAspect();
-      if (this.preview.isActive()) {
-        void this.preview.capture(this.video, () => ({
-          mode: this.mode, active: true, ...this.data!.status(performance.now()),
-        }), this.cfg.mirror !== false);
-      }
+      const wantOverlayLandmarks = this.preview.isActive();
+      if (wantOverlayLandmarks) {
+        const now = performance.now();
+        for (const key of ['face', 'hands', 'pose'] as const) {
+          const stamp = `${key}At` as const;
+          if (now - (this.overlay[stamp] ?? -Infinity) > 350) {
+            delete this.overlay[key];
+            delete this.overlay[stamp];
+          }
+        }
+        void this.preview.capture(this.video, () => this.trackingSnapshot(), this.mirrored, this.overlay);
+      } else if (this.overlay.faceAt !== undefined || this.overlay.handsAt !== undefined || this.overlay.poseAt !== undefined) this.overlay = {};
       try {
         if (this.inference) {
-          this.inference.process(this.video, missed);
+          this.inference.process(this.video, missed, wantOverlayLandmarks);
           return;
         }
-        const result = this.tracker.step(this.cfg, { manualProjection: true, petEyeCompensation: true });
-        if (result.measurements)
-          this.data.record(result.measurements, result.telemetry.fps, performance.now(), missed);
+        const result = this.tracker.step(this.cfg, { manualProjection: true, petEyeCompensation: true,
+          wantOverlayLandmarks, calibrationGen: this.calibrationGen });
+        if (result.measurements) this.accept(result.measurements, result.telemetry.fps, missed);
       } catch {
         this.fault('tracking-error');
       }
@@ -584,7 +782,18 @@ export class StageCamera {
 
   sample() {
     if (this.nextVideoFrame === null) this.measure(0);
-    return this.data?.sample(performance.now());
+    if (!this.data) return;
+    const now = performance.now();
+    const params = { ...this.data.sample(now) };
+    if (!this.data.faceFresh(now)) {
+      delete params.ParamEyeLOpen;
+      delete params.ParamEyeROpen;
+      for (const key of Object.keys(params) as ParamId[]) {
+        if (key.startsWith('ParamMouth') || key === 'ParamCheekPuff') delete params[key];
+      }
+    }
+    if (this.gesture) Object.assign(params, this.gesture.paramOverrides);
+    return params;
   }
 
   dispose() {
