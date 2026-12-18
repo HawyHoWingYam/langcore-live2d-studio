@@ -104,7 +104,7 @@ export default function StageApp() {
 
     const acting = new StagePerformance((status, seq, cueId, detail) => {
       send('AVATAR_STAGE_STATUS', { status, mode: acting.mode, seq, cueId, detail });
-    }, (patch) => appearance.show(patch));
+    }, (patch) => appearance.show(patch), () => camera.reconcileGestureOverride());
     const camera = new StageCamera(video, (status, detail, tracking) => {
       send('AVATAR_STAGE_STATUS', { status, seq: acting.configSeq, mode: acting.mode, detail, tracking });
       if (status === 'camera-started' || status === 'camera-stopped') void cameraDevices();
@@ -165,7 +165,7 @@ export default function StageApp() {
       const drawStart = performance.now();
       const dt = lastTime ? (now - lastTime) / 1000 : 1 / 60;
       const held = camera.sample();
-      const { params, allowAutoBlink, expressionParts } = acting.sample(now, dt, held);
+      const { params, allowAutoBlink, expressionParts } = acting.sample(now, dt, held, camera.sampleGestures());
       const frame = physics.update(dt, params, stagePhysics, allowAutoBlink);
       appearance.prepare(frame, canvas.clientWidth / canvas.clientHeight, expressionParts);
       renderer!.render(frame, stageView);
@@ -230,6 +230,9 @@ export default function StageApp() {
         await renderer.loadRig(data, pack.render, abort.signal);
         if (expired()) return;
         acting.setNecklessFollow(Boolean(data.necklessMascot));
+        const parts = new Set(data.parts.map(p => p.id));
+        camera.setAvailableParts(parts);
+        acting.setRigParts(parts, pack.props);
         appearance.load(data);
         physics.reset();
         render(performance.now());
@@ -267,7 +270,7 @@ export default function StageApp() {
         case 'AVATAR_STAGE_PREVIEW':
           if (authorized && ready && role === 'stage_primary' && data.stageInstance === stageInstance) {
             if (!data.enabled) camera.setPreview(false, '');
-            else if (typeof data.token === 'string' && /^\S{8,128}$/.test(data.token)) camera.setPreview(true, data.token);
+            else if (typeof data.token === 'string' && /^\S{8,128}$/.test(data.token)) camera.setPreview(true, data.token, data.previewMode);
           }
           break;
         case 'AVATAR_STAGE_PRELOAD':

@@ -59,6 +59,7 @@ import { resolvePropLabel } from '../characters/registry';
 import { countWornOutfitAccessories } from '../characters/outfitAccessories';
 import { CharacterSwitcher } from './CharacterSwitcher';
 import { useStudioExtras } from './studioI18nExtras';
+import { ModularExpressionBar, PoseActionGrid, type ExpressionControlProps } from './TrackingDock';
 import { filterParamDefinitionsForCapabilities } from './studioPanelModel';
 import { StudioSlider } from './StudioSlider';
 import { SpeechPanel, useSpeechDict } from './SpeechPanel';
@@ -94,7 +95,7 @@ export type MobileSheetId =
   | null;
 type PartFilter = 'all' | 'face' | 'hair' | 'body' | 'accessory';
 
-interface MobileStudioChromeProps {
+interface MobileStudioChromeProps extends ExpressionControlProps {
   activeCharacterId: CharacterId;
   onSelectCharacter: (id: CharacterId) => void;
   characterLoading?: boolean;
@@ -257,6 +258,7 @@ export const MobileStudioChrome: React.FC<MobileStudioChromeProps> = React.memo(
   onExportCubism,
   cubismExportBusy,
   onToggleChrome,
+  ...controls
 }) => {
   const { locale, t, getBgLabel, getModeLabel, getPartLabel } = useI18n();
   const speechDict = useSpeechDict();
@@ -918,6 +920,8 @@ export const MobileStudioChrome: React.FC<MobileStudioChromeProps> = React.memo(
                   })}
                 </div>
 
+                <ModularExpressionBar {...controls} manifest={manifest} capabilities={capabilities} />
+
                 <div className="flex flex-col gap-1.5">
                   <span className="text-[11px] font-medium text-[var(--md-sys-color-on-surface-variant)]">
                     {t.vowelsAiueo}
@@ -979,6 +983,8 @@ export const MobileStudioChrome: React.FC<MobileStudioChromeProps> = React.memo(
                     </div>
                   );
                 })()}
+
+                <PoseActionGrid {...controls} manifest={manifest} capabilities={capabilities} partStates={partStates} />
 
                 {characterProps.length > 0 && (() => {
                   const activeCount = characterProps.filter((p) => partStates[p.id]?.visible).length;

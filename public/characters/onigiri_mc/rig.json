@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "modelName": "hyakunousha-onigiri-mc-3d-v2",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "canvasWidth": 864,
   "canvasHeight": 1152,
   "headPivot": [
@@ -147,14 +147,18 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_L.png",
       "bounds": {
-        "x": 606,
-        "y": 487,
-        "w": 176,
-        "h": 163
+        "x": 585,
+        "y": 479,
+        "w": 210,
+        "h": 152
       },
       "visible": true,
       "opacity": 1.0,
-      "poseTag": "wave"
+      "poseTag": "wave",
+      "gripAnchor": [
+        727.0,
+        538.0
+      ]
     },
     {
       "id": "arm_L_idle",
@@ -170,10 +174,10 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_L_idle.png",
       "bounds": {
-        "x": 615,
-        "y": 552,
-        "w": 112,
-        "h": 247
+        "x": 585,
+        "y": 564,
+        "w": 125,
+        "h": 183
       },
       "visible": false,
       "opacity": 1.0,
@@ -193,14 +197,18 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_L_cheer.png",
       "bounds": {
-        "x": 606,
+        "x": 585,
         "y": 414,
-        "w": 164,
+        "w": 185,
         "h": 237
       },
       "visible": false,
       "opacity": 1.0,
-      "poseTag": "cheer"
+      "poseTag": "cheer",
+      "gripAnchor": [
+        719.2,
+        480.4
+      ]
     },
     {
       "id": "arm_L_thumbsup",
@@ -216,10 +224,10 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_L_thumbsup.png",
       "bounds": {
-        "x": 596,
-        "y": 466,
-        "w": 167,
-        "h": 185
+        "x": 585,
+        "y": 468,
+        "w": 198,
+        "h": 193
       },
       "visible": false,
       "opacity": 1.0,
@@ -239,10 +247,10 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_L_finger_heart.png",
       "bounds": {
-        "x": 545,
-        "y": 406,
-        "w": 221,
-        "h": 270
+        "x": 585,
+        "y": 409,
+        "w": 179,
+        "h": 250
       },
       "visible": false,
       "opacity": 1.0,
@@ -262,10 +270,10 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_L_mini_heart.png",
       "bounds": {
-        "x": 574,
-        "y": 370,
-        "w": 243,
-        "h": 272
+        "x": 585,
+        "y": 392,
+        "w": 217,
+        "h": 246
       },
       "visible": false,
       "opacity": 1.0,
@@ -285,10 +293,10 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_R_idle.png",
       "bounds": {
-        "x": 138,
+        "x": 158,
         "y": 559,
-        "w": 118,
-        "h": 238
+        "w": 122,
+        "h": 184
       },
       "visible": false,
       "opacity": 1.0,
@@ -308,14 +316,18 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_R_cheer.png",
       "bounds": {
-        "x": 85,
-        "y": 402,
-        "w": 158,
-        "h": 250
+        "x": 96,
+        "y": 417,
+        "w": 184,
+        "h": 237
       },
       "visible": false,
       "opacity": 1.0,
-      "poseTag": "cheer"
+      "poseTag": "cheer",
+      "gripAnchor": [
+        145.5,
+        481.4
+      ]
     },
     {
       "id": "arm_R_thumbsup",
@@ -331,10 +343,10 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_R_thumbsup.png",
       "bounds": {
-        "x": 80,
-        "y": 463,
-        "w": 184,
-        "h": 189
+        "x": 86,
+        "y": 467,
+        "w": 194,
+        "h": 182
       },
       "visible": false,
       "opacity": 1.0,
@@ -354,14 +366,18 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_R_wave.png",
       "bounds": {
-        "x": 68,
-        "y": 444,
-        "w": 185,
-        "h": 207
+        "x": 71,
+        "y": 479,
+        "w": 209,
+        "h": 152
       },
       "visible": false,
       "opacity": 1.0,
-      "poseTag": "wave"
+      "poseTag": "wave",
+      "gripAnchor": [
+        138.4,
+        538.0
+      ]
     },
     {
       "id": "face_base",
@@ -422,10 +438,10 @@
       "meshRows": 12,
       "src": "./characters/onigiri_mc/parts/arm_R_chopsticks.png",
       "bounds": {
-        "x": 84,
-        "y": 469,
-        "w": 335,
-        "h": 241
+        "x": 156,
+        "y": 505,
+        "w": 243,
+        "h": 201
       },
       "visible": false,
       "opacity": 1.0,
@@ -468,10 +484,10 @@
       "meshRows": 8,
       "src": "./characters/onigiri_mc/parts/arm_both_heart_hollow.png",
       "bounds": {
-        "x": 177,
-        "y": 521,
-        "w": 511,
-        "h": 201
+        "x": 185,
+        "y": 528,
+        "w": 496,
+        "h": 178
       },
       "visible": false,
       "opacity": 1.0,
@@ -491,10 +507,10 @@
       "meshRows": 8,
       "src": "./characters/onigiri_mc/parts/arm_both_heart_glow.png",
       "bounds": {
-        "x": 177,
-        "y": 521,
-        "w": 511,
-        "h": 201
+        "x": 185,
+        "y": 524,
+        "w": 496,
+        "h": 204
       },
       "visible": false,
       "opacity": 1.0,
@@ -514,10 +530,10 @@
       "meshRows": 8,
       "src": "./characters/onigiri_mc/parts/arm_both_onigiri.png",
       "bounds": {
-        "x": 177,
-        "y": 514,
-        "w": 511,
-        "h": 234
+        "x": 186,
+        "y": 521,
+        "w": 494,
+        "h": 199
       },
       "visible": false,
       "opacity": 1.0,

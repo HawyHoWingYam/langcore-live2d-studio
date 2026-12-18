@@ -1,3 +1,4 @@
+import { resolveEyeStarryForSide } from '../types/live2d.ts';
 import {
   PARAM_DEFINITIONS,
   type CharacterRenderConfig,
@@ -943,7 +944,8 @@ export class Live2DWebGLRenderer {
   private fOpenR = 1;
   private fSmileL = 0;
   private fSmileR = 0;
-  private fStarry = 0;
+  private lastEyeLStarry = 0;
+  private lastEyeRStarry = 0;
   private fMouthOpen = 0;
   private fMouthForm = 0;
   private fMouthFunnel = 0;
@@ -1579,9 +1581,15 @@ export class Live2DWebGLRenderer {
       }
     }
 
+    const starryL = resolveEyeStarryForSide(p, true);
+    const starryR = resolveEyeStarryForSide(p, false);
+    if (Math.abs(starryL - this.lastEyeLStarry) > 1e-5 || Math.abs(starryR - this.lastEyeRStarry) > 1e-5) {
+      changed = true;
+      this.lastEyeLStarry = starryL;
+      this.lastEyeRStarry = starryR;
+    }
     return (
-      changed ||
-      p.ParamEyeStarry > 0.001 ||
+      changed || starryL > 0.001 || starryR > 0.001 ||
       Math.abs(p.ParamTailSway) > 0.002 ||
       this.hasVisibleAnimatedProp
     );
@@ -2000,7 +2008,6 @@ export class Live2DWebGLRenderer {
     this.fOpenR = Math.max(0, Math.min(1.25, p.ParamEyeROpen));
     this.fSmileL = Math.max(0, Math.min(1, p.ParamEyeLSmile));
     this.fSmileR = Math.max(0, Math.min(1, p.ParamEyeRSmile));
-    this.fStarry = Math.max(0, Math.min(1, p.ParamEyeStarry));
     this.fMouthOpen = Math.max(0, Math.min(1, p.ParamMouthOpenY));
     this.fMouthForm = Math.max(-1, Math.min(1, p.ParamMouthForm));
     this.fMouthFunnel = Math.max(0, Math.min(1, p.ParamMouthFunnel));
@@ -2150,7 +2157,6 @@ export class Live2DWebGLRenderer {
     const openR = this.fOpenR;
     const smileL = this.fSmileL;
     const smileR = this.fSmileR;
-    const starry = this.fStarry;
     const mouthOpen = this.fMouthOpen;
     const mouthForm = this.fMouthForm;
     const mouthFunnel = this.fMouthFunnel;
@@ -2165,6 +2171,7 @@ export class Live2DWebGLRenderer {
     let sparkleBoost = 0;
 
     const isLeftPart = part.sideSign >= 0;
+    const sideStarry = resolveEyeStarryForSide(p, isLeftPart);
     const eyeClosedF = isLeftPart ? this.fClosedFactorL : this.fClosedFactorR;
     const hasAltEyeSide = isLeftPart ? this.fHasAltEyeL : this.fHasAltEyeR;
 
@@ -2196,10 +2203,10 @@ export class Live2DWebGLRenderer {
         opacity = 0;
       } else {
         const eyeOpenVal = isLeftPart ? openL : openR;
-        opacity = computeStarryEyeOpacity(part.meta.opacity, starry, eyeClosedF, eyeOpenVal);
+        opacity = computeStarryEyeOpacity(part.meta.opacity, sideStarry, eyeClosedF, eyeOpenVal);
       }
     } else if (role === PartRole.EYE_CREASE) {
-      opacity *= Math.max(0.28, 1 - eyeClosedF * 0.7);
+      opacity *= hasAltEyeSide ? 0 : Math.max(0.28, 1 - eyeClosedF * 0.7);
     }
 
     if (role === PartRole.MOUTH_ALT) {
@@ -2249,9 +2256,9 @@ export class Live2DWebGLRenderer {
       role === PartRole.EYE_HIGHLIGHT_SUB ||
       role === PartRole.EYE_STARRY
     ) {
-      sparkleBoost = 0.7 + (smileL + smileR) * 0.35 + starry * 0.45;
+      sparkleBoost = 0.7 + (smileL + smileR) * 0.35 + sideStarry * 0.45;
     } else if (part.isIrisGlow) {
-      sparkleBoost = 0.42 + (smileL + smileR) * 0.25 + starry * 0.35;
+      sparkleBoost = 0.42 + (smileL + smileR) * 0.25 + sideStarry * 0.35;
     } else if (part.isTailGlow) {
       sparkleBoost = 0.22 + Math.abs(p.ParamTailSway) * 0.25;
     }
@@ -2755,7 +2762,7 @@ export class Live2DWebGLRenderer {
           break;
         }
         case PartRole.BLUSH: {
-          const altEyeDodge = (this.fHasAltEyeL || this.fHasAltEyeR) ? (isLeftPart ? 7.0 : -7.0) : 0;
+          const altEyeDodge = hasAltEyeSide ? (isLeftPart ? 7.0 : -7.0) : 0;
           x += (u - 0.5) * cheekPuff * 4.5 + altEyeDodge;
           this.applyHeadTransformInPlace(x, y, 0.58, 0.52, 0.052);
           x = this.tmpX;

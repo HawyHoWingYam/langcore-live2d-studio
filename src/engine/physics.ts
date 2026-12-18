@@ -131,6 +131,8 @@ export class Live2DPhysicsEngine {
 
     const out = this.outParams;
     Object.assign(out, input);
+    out.ParamEyeLStarry = input.ParamEyeLStarry;
+    out.ParamEyeRStarry = input.ParamEyeRStarry;
 
     // 1. Natural Breathing cycle
     if (config.breathEnabled) {

@@ -59,7 +59,7 @@ export function footShadow(rig: ParsedRigManifest, aspect: number, view = stageV
 }
 
 /** Shared by the silent stage and the offline rehearsal. Keeps all part
- * changes atomic and expression swaps separate from the mouth and props. */
+ * changes atomic and facial expression swaps separate from props. */
 export class StageAppearance {
   parts: PetPartStateMap = {};
   private defaults: PetPartStateMap = {};
@@ -73,6 +73,7 @@ export class StageAppearance {
   private left: Range = free;
   private right: Range = free;
   private elevation = -1;
+  private suspendedHandProps = new Set<string>();
   private trackHands = false;
   private trackEyes = false;
 
@@ -96,35 +97,61 @@ export class StageAppearance {
 
   track(eyes: boolean, hands: boolean) {
     if (eyes === this.trackEyes && hands === this.trackHands) return;
+    const enteringEyes = eyes && !this.trackEyes;
+    const enteringHands = hands && !this.trackHands;
     this.trackEyes = eyes;
     this.trackHands = hands;
-    if (eyes || hands) this.show({});
+    if (enteringHands || enteringEyes) {
+      const release: Patch = {};
+      if (enteringHands) for (const id of this.pairedArmIds()) release[id] = false;
+      this.show(release);
+    }
+  }
+
+  private pairedArmIds() {
+    return Object.values(this.manifest?.variantGroups ?? {})
+      .filter(g => g.exclusiveWith?.includes('arm_L') && g.exclusiveWith.includes('arm_R'))
+      .flatMap(g => g.partIds);
+  }
+
+  private isPairedArmActive() {
+    return this.pairedArmIds().some(id => this.parts[id]?.visible);
   }
 
   show(patch: Patch | null) {
     if (!this.manifest) return;
     if (!patch) {
       this.hidden.clear();
+      this.suspendedHandProps.clear();
       this.expression = undefined;
       this.parts = structuredClone(this.defaults);
     } else {
       const allowed: Patch = {};
       for (const [id, value] of Object.entries(patch)) {
-        if (typeof value === 'boolean' && !/^(mouth_|eye_[LR]_alt_)/.test(id)) allowed[id] = value;
+        if (value === false) this.suspendedHandProps.delete(id);
+        if (typeof value === 'boolean' && !/^(mouth_|eye_[LR]_(alt_|closed$))/.test(id)) allowed[id] = value;
       }
       this.parts = resolvePartVisibilityWithRules(this.parts, allowed, this.manifest, this.props,
         { autoHiddenParts: this.hidden });
     }
-    // A paired heart is one painted part and cannot follow two independent
-    // wrists. Release it on takeover and reject stale costume patches while
-    // tracking. The operator can deliberately select it again afterwards.
-    const clear: Patch = {};
-    if (this.trackHands) {
-      for (const group of Object.values(this.manifest.variantGroups ?? {})) {
-        if (!group.exclusiveWith?.includes('arm_L') || !group.exclusiveWith.includes('arm_R')) continue;
-        for (const id of group.partIds) if (this.parts[id]?.visible) clear[id] = false;
+    if (this.isPairedArmActive()) {
+      for (const { id, attach } of this.props) {
+        if ((attach === 'hand_L' || attach === 'hand_R') && this.parts[id]?.visible) {
+          this.suspendedHandProps.add(id);
+          this.parts[id].visible = false;
+        }
       }
+    } else if (this.suspendedHandProps.size) {
+      const restore: Patch = Object.fromEntries([...this.suspendedHandProps].map(id => [id, true]));
+      // Explicit arm choices in the release take priority over prop auto-arms.
+      for (const [id, value] of Object.entries(patch ?? {})) {
+        if (typeof value === 'boolean' && /^arm_[LR]/.test(id)) restore[id] = value;
+      }
+      this.parts = resolvePartVisibilityWithRules(this.parts, restore, this.manifest, this.props,
+        { autoHiddenParts: this.hidden });
+      this.suspendedHandProps.clear();
     }
+    const clear: Patch = {};
     if (this.trackEyes) {
       for (const p of this.props) {
         if (p.attach === 'head' && /shades|sunglasses/.test(p.id) && this.parts[p.id]?.visible) clear[p.id] = false;
@@ -139,7 +166,9 @@ export class StageAppearance {
 
   private apply() {
     const rig = this.manifest;
-    if (rig?.necklessMascot) {
+    if (this.isPairedArmActive()) {
+      this.left = this.right = [0, 0, 0];
+    } else if (rig?.necklessMascot) {
       const travel = (side: string) => {
         const arm = rig.parts.find(p => p.id.startsWith('arm_' + side) && this.parts[p.id]?.visible);
         const held = this.props.some(p => p.attach === 'hand_' + side && this.parts[p.id]?.visible);
@@ -160,14 +189,14 @@ export class StageAppearance {
     } else this.update(this.parts);
   }
 
-  private eyes(next?: Patch) {
+  private applyExpression(next?: Patch) {
     if (this.expression === next || !this.manifest) return;
     const patch: Patch = {};
     for (const key of Object.keys(this.expression ?? {})) {
-      if (/^eye_[LR]_alt_/.test(key)) patch[key] = false;
+      if (/^(eye_[LR]_alt_|mouth_alt_)/.test(key)) patch[key] = false;
     }
     for (const [key, value] of Object.entries(next ?? {})) {
-      if (/^eye_[LR]_alt_/.test(key)) patch[key] = value;
+      if (/^(eye_[LR]_alt_|mouth_alt_)/.test(key)) patch[key] = value;
     }
     this.expression = next;
     if (Object.keys(patch).length) {
@@ -179,7 +208,7 @@ export class StageAppearance {
   // Only modify the disposable physics output. Keep the actor and manual
   // tracking values intact across prop changes and camera dropouts.
   prepare(frame: ParamValues, aspect: number, expression?: Patch) {
-    this.eyes(expression);
+    this.applyExpression(expression);
     if (!this.manifest?.necklessMascot) return;
     frame.ParamArmL = armPosition(frame.ParamArmL, this.left);
     frame.ParamArmR = armPosition(frame.ParamArmR, this.right);

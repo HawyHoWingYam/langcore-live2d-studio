@@ -32,11 +32,114 @@ import { StudioSlider } from './StudioSlider';
 import { useI18n } from '../i18n/translations';
 import type { CharacterPropSpec } from '../characters/types';
 import { resolvePropLabel } from '../characters/registry';
-import { useStudioExtras } from './studioI18nExtras';
+import type { EyeChannelValue, FacialValues, MouthChannelValue } from '../engine/expressionCompositor';
+import type { RigCapabilities, RigManifest } from '../types/live2d';
+import { extractPoseQuickItems, getAvailableFacialChannelOptions, poseLabelKey } from './studioPanelModel';
+import { EXPRESSION_CONTROLS, useStudioExtras } from './studioI18nExtras';
 import { isDockSourceTelemetryActive } from '../engine/trackingSourceState';
 import { countWornOutfitAccessories } from '../characters/outfitAccessories';
 
-interface TrackingDockProps {
+export interface ExpressionControlProps {
+  facialChannels: FacialValues;
+  onSelectFacialChannel: (channel: keyof FacialValues, value: EyeChannelValue | MouthChannelValue) => void;
+  onSelectPosePart: (partId: string) => void;
+  grooveActive?: boolean;
+  onToggleGrooveDance?: () => void;
+  onTriggerHatTip?: () => void;
+}
+
+interface RigProps {
+  manifest?: RigManifest | null;
+  capabilities?: RigCapabilities;
+}
+
+function QuickButton({ active, onClick, children }: {
+  active?: boolean; onClick: () => void; children: React.ReactNode;
+}) {
+  return (
+    <button type="button" aria-pressed={active} onClick={onClick}
+      className="md3-interactive cursor-pointer rounded-2xl px-2 py-1 min-h-9 lg:min-h-7 text-[11px] font-medium leading-tight"
+      style={{
+        color: active ? 'var(--md-sys-color-on-primary-container)' : 'var(--md-sys-color-on-surface)',
+        background: active ? 'var(--md-sys-color-primary-container)' : 'var(--md-sys-color-surface-container)',
+        border: `1px solid var(--md-sys-color-${active ? 'primary' : 'outline-variant'})`,
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+export function ModularExpressionBar({ manifest, capabilities, facialChannels, onSelectFacialChannel }:
+  RigProps & Pick<ExpressionControlProps, 'facialChannels' | 'onSelectFacialChannel'>) {
+  const { locale } = useI18n();
+  const labels = EXPRESSION_CONTROLS[locale];
+  const options = getAvailableFacialChannelOptions(manifest, capabilities);
+  return (
+    <section className="grid gap-2 shrink-0">
+      <h3 className="text-xs font-semibold">{labels.mix}</h3>
+      {(['leftEye', 'rightEye', 'mouth'] as const).map(channel => (
+        <div key={channel} role="group" aria-label={labels[channel]} className="flex gap-1.5 items-start">
+          <span className="text-[11px] font-medium w-10 pt-1.5 shrink-0">{labels[channel]}</span>
+          <div className="flex flex-wrap gap-1">
+            {options[channel].map(value => (
+              <QuickButton key={value} active={facialChannels[channel] === value}
+                onClick={() => onSelectFacialChannel(channel, value)}>{labels[value]}</QuickButton>
+            ))}
+          </div>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+export function PoseActionGrid({ manifest, capabilities, partStates, onSelectPosePart,
+  onTriggerHatTip, grooveActive, onToggleGrooveDance }: RigProps &
+  Omit<ExpressionControlProps, 'facialChannels' | 'onSelectFacialChannel'> & Pick<TrackingDockProps, 'partStates'>) {
+  const { locale } = useI18n();
+  const labels = EXPRESSION_CONTROLS[locale];
+  const poses = extractPoseQuickItems(manifest);
+  const hatTip = capabilities?.necklessMascot && onTriggerHatTip;
+  if (!poses.length && !hatTip && !onToggleGrooveDance) return null;
+  return (
+    <section className="grid gap-1.5 shrink-0">
+      <h3 className="text-xs font-semibold">{labels.poses}</h3>
+      {(['both', 'left', 'right'] as const).map(side => {
+        const items = poses.filter(item => item.side === side);
+        if (!items.length) return null;
+        return (
+          <div key={side} role="group" aria-label={labels[side]} className="grid gap-1">
+            <span className="text-[11px] font-medium">{labels[side]}</span>
+            <div className="grid grid-cols-2 gap-1">
+              {items.map(item => {
+                const key = poseLabelKey(item);
+                const name = Object.hasOwn(labels, key) ? labels[key as keyof typeof labels]
+                  : locale.startsWith('zh') ? item.nameZh : item.name;
+                return (
+                  <QuickButton key={item.id} active={!!partStates[item.id]?.visible}
+                    onClick={() => onSelectPosePart(item.id)}>{item.icon} {name}</QuickButton>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+      {(hatTip || onToggleGrooveDance) && (
+        <>
+          <span className="text-[11px] font-medium">{labels.actions}</span>
+          <div className="grid grid-cols-2 gap-1">
+            {hatTip && <QuickButton onClick={hatTip}>{labels.hatTip}</QuickButton>}
+            {onToggleGrooveDance && <QuickButton active={!!grooveActive} onClick={onToggleGrooveDance}>
+              {labels.groove}
+            </QuickButton>}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+interface TrackingDockProps extends ExpressionControlProps, RigProps {
   activeExpressionId: string;
   onSelectExpression: (id: string) => void;
   activeVowelId: VowelPreset['id'] | null;
@@ -69,8 +172,6 @@ interface TrackingDockProps {
   iphoneConnecting: boolean;
   onToggleIphoneConnect: () => void;
   onCopyObsUrl: () => void;
-  /** Optional quick hat-tip trigger for rigs with an alive detachable hat. */
-  onTriggerHatTip?: () => void;
 }
 
 const MOCAP_UI_LABELS = {
@@ -180,6 +281,7 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
   onToggleIphoneConnect,
   onCopyObsUrl,
   onTriggerHatTip,
+  ...controls
 }) => {
   const { locale, t } = useI18n();
   const extras = useStudioExtras(locale);
@@ -253,6 +355,8 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
           })}
         </div>
 
+        <ModularExpressionBar {...controls} />
+
         {/* AIUEO Vowel Quick Row */}
         <div
           className="pt-2 border-t flex flex-col gap-1.5"
@@ -323,6 +427,8 @@ export const TrackingDock: React.FC<TrackingDockProps> = React.memo(({
             </div>
           );
         })()}
+
+        <PoseActionGrid {...controls} partStates={partStates} onTriggerHatTip={onTriggerHatTip} />
 
         {/* Declarative Character Props (progressive disclosure — hidden when pack declares none) */}
         {characterProps.length > 0 && (() => {

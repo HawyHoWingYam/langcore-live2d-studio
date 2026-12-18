@@ -214,8 +214,8 @@ test('camera mappings switch on the same stream, interrupted models leave no sta
       await camera.configure(mode, { startCamera: true });
       assert.equal(camera.cfg.enableHandTracking, mode !== 'face');
       assert.equal(camera.cfg.enablePoseTracking, mode !== 'face');
-      assert.equal(camera.cfg.micLocked, true);
-      assert.equal(camera.cfg.autoGestureSwap, false);
+      assert.equal(camera.cfg.micLocked, false);
+      assert.equal(camera.cfg.autoGestureSwap, true);
       assert.deepEqual(tracker.smoothed, {});
     }
     assert.equal(opens, 1);
@@ -252,9 +252,9 @@ test('late frame, ordinary hand exit, 120 lost poses, long face loss and frozen 
   data.record({ ...m, frameAt: 10, params: { ParamLegL: 0 } }, 30, 25);
   data.record({ ...m, frameAt: 21, params: { ParamLegL: 0 } }, 30, 300);
   assert.equal(data.held.ParamLegL, 0.9);
-  assert.equal(data.held.ParamMouthOpenY, undefined);
+  assert.equal(data.held.ParamMouthOpenY, 1);
   data.record({ ...m, frameAt: 330, hands: ['L'], params: { ParamArmR: -1 } }, 30, 330);
-  assert.equal(data.held.ParamArmR, 0.8);
+  assert.equal(data.held.ParamArmR, -1);
   data.record({ ...m, frameAt: 350, params: { ParamArmR: -1 } }, 30, 350);
   assert.equal(data.held.ParamArmR, -1);
   for (let i = 1; i <= 120; i++) {
@@ -305,7 +305,7 @@ test('capture, detector and missed-frame diagnostics are separate and stale resu
   assert.equal(data.held.ParamAngleY, 30);
 });
 
-test('dramatic eye sprites never hide live eyes or accompany a name and cue gestures cannot commandeer the operator', () => {
+test('dramatic eye sprites survive camera mode but never accompany a name and cue gestures cannot commandeer the operator', () => {
   const { actor } = fixture();
   actor.configure({ seq: 1, expression: 'heart' }, 0);
   assert.equal(actor.sample(16, 0.016).expressionParts.eye_L_alt_heart, true);
@@ -315,7 +315,7 @@ test('dramatic eye sprites never hide live eyes or accompany a name and cue gest
   actor.configure({ seq: 2, mode: 'upper', keyframes: [{ t: 0.2, params: { ParamArmL: 1 } }] }, 80);
   for (let t = 96; t < 330; t += 16) {
     const frame = actor.sample(t, 0.016, { ParamAngleX: 3 });
-    assert.equal(frame.expressionParts, undefined);
+    assert.equal(frame.expressionParts.eye_L_alt_heart, true);
     assert.ok(frame.params.ParamArmL < 0.1);
   }
 });
@@ -344,7 +344,8 @@ test('face mode accepts photo arms and torso from controls or a cue, with head a
       assert.equal(p.ParamAngleZ, 0); // Missing head data cannot expose authored head motion.
       assert.ok(p.ParamEyeLOpen > 0.95 && p.ParamMouthOpenY > 0.4);
       assert.equal(p.ParamLegL, 0);
-      assert.equal(p.ParamHatLift, 0);
+      if (source === 'operator') assert.ok(p.ParamHatLift > .99);
+      else assert.equal(p.ParamHatLift, 0);
       if (mode === 'face') {
         assert.ok(p.ParamArmL > 0.79 && p.ParamArmR > 0.33 && p.ParamBodyAngleZ > 2.95);
       } else {
@@ -403,7 +404,7 @@ test('only final audio drives the mouth, including a duration-less live source w
   actor.configure({ seq: 2, emotion: 'excited', expression: 'cry', motionPreset: 'greet_wave' }, 3990);
   actor.audio({ ...start, status: 'ended' }, 4000);
   for (let i = 0; i < 15; i++) actor.sample(4000 + i * 16, 0.016, { ParamMouthOpenY: 1 });
-  assert.equal(actor.pose.ParamMouthOpenY, 0);
+  assert.ok(Math.abs(actor.pose.ParamMouthOpenY - .55) < .001); // Manual cry grace resumes.
   assert.deepEqual(reports.map(r => r[0]), ['started','ended']);
 });
 
@@ -446,18 +447,37 @@ test('names and the brief nod stay attentive across every personality and emotio
   }
 });
 
-test('a rejoined name preserves camera eyes and brows and excludes camera jaw and stale mood', () => {
+test('a rejoined name keeps attentive eyes and brows and excludes camera jaw and stale mood', () => {
   const { actor } = fixture();
   actor.configure({ seq: 1, mode: 'upper', emotion: 'excited', expression: 'amused' }, 0);
   actor.audio({ ...start, nameReading: true, rejoin: true, durationMs: 2000, level: 0 }, 15);
   for (let time = 16; time < 700; time += 16) {
     actor.sample(time, 0.016, { ParamEyeLOpen: 0.34, ParamBrowLY: -0.4, ParamMouthOpenY: 0.99 });
   }
-  assert.ok(Math.abs(actor.pose.ParamEyeLOpen - 0.34) < 0.001);
-  assert.ok(Math.abs(actor.pose.ParamBrowLY + 0.4) < 0.002);
+  assert.ok(Math.abs(actor.pose.ParamEyeLOpen - 1) < 0.001);
+  assert.ok(Math.abs(actor.pose.ParamBrowLY + 0.06) < 0.002);
   assert.ok(actor.pose.ParamEyeStarry < 0.001);
   assert.equal(actor.pose.ParamMouthOpenY, 0);
   assert.equal(actor.emotion, 'excited');
+});
+
+test('reading and the name nod ignore closed webcam eyes and wandering gaze but keep head tracking', () => {
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'face' }, 0);
+  const held = { ParamEyeLOpen: 0, ParamEyeROpen: 0, ParamEyeLSmile: 1, ParamEyeRSmile: 1,
+    ParamEyeBallX: 1, ParamEyeBallY: -1, ParamEyeStarry: 1, ParamBrowLAngle: 1, ParamAngleX: 8 };
+  actor.audio({ ...start, nameReading: true }, 0);
+  for (const end of [500, 1000]) {
+    for (let t = end - 480; t <= end; t += 20) actor.sample(t, .02, held);
+    const p = actor.pose;
+    assert.ok(p.ParamEyeLOpen > .99 && p.ParamEyeROpen > .99 && p.ParamAngleX > 7.9);
+    assert.ok(p.ParamEyeLSmile + p.ParamEyeRSmile + p.ParamEyeStarry < .01);
+    assert.ok(Math.abs(p.ParamEyeBallX) + Math.abs(p.ParamEyeBallY) < .01 && Math.abs(p.ParamBrowLAngle + .08) < .01);
+    if (end === 500) {
+      actor.audio({ ...start, status: 'ended' }, end);
+      actor.configure({ seq: 2, motionPreset: 'name_nod' }, end);
+    }
+  }
 });
 
 test('independent mixed-language spans, explicit Japanese Han name, exact supplied timing, no tag-shaped vowels', () => {
@@ -549,3 +569,270 @@ test('existing rig and actual prop groups stay exclusive through 35 x 35 directe
     assert.equal(end.headdress_top_hat.visible, second !== 'prop_headband_ganbatte');
   }
 });
+
+test('manual facial and arm choices block only their own camera channels for three seconds', () => {
+  const patches = [];
+  let reconciled = 0;
+  const a = new StagePerformance(() => {}, patch => patches.push(patch), () => reconciled++);
+  a.configure({ seq: 1, mode: 'upper', facialChannels: { leftEye: 'money' }, props: { arm_L: true } }, 10);
+  const snapshot = { facialChannels: { leftEye: 'heart', rightEye: 'heart' },
+    partPatch: { arm_L_cheer: true, arm_R_cheer: true }, paramOverrides: { ParamHatLift: .7 } };
+  const first = a.sample(20, .05, {}, snapshot).expressionParts;
+  assert.ok(first.eye_L_alt_money && first.eye_R_alt_heart);
+  assert.equal(a.sample(3009, .05, {}, snapshot).expressionParts, first);
+  assert.deepEqual(patches, [{arm_L: true}, {arm_R_cheer: true}]);
+  assert.ok(a.sample(3010, .05, {}, snapshot).expressionParts.eye_L_alt_heart);
+  assert.equal(reconciled, 1);
+  assert.deepEqual(patches.at(-1), snapshot.partPatch);
+  a.audio({ ...start, nameReading: true }, 3020);
+  assert.equal(a.sample(3030, .05, {}, { ...snapshot, partPatch: {arm_L: true} }).expressionParts, undefined);
+  assert.equal(patches.length, 3);
+});
+
+test('one-shot idle waits for reading and arm grace without undoing newer director choices', () => {
+  const { actor, patches } = fixture();
+  actor.configure({ seq: 1, mode: 'upper' }, 0);
+  const heart = { arm_both_heart: true, prop_floating_hearts_notes: true };
+  const idle = { arm_L_idle: true, arm_R_idle: true, arm_both_heart: false, prop_floating_hearts_notes: false };
+  actor.sample(10, .02, {}, { partPatch: heart });
+  actor.audio({ ...start, nameReading: true }, 20);
+  actor.sample(40, .02, {}, { gesture: 'idle', partPatch: idle });
+  assert.deepEqual(patches, [heart]);
+  actor.audio({ ...start, status: 'ended' }, 60);
+  actor.sample(60, .02);
+  assert.deepEqual(patches, [heart, idle]);
+
+  actor.sample(80, .02, {}, { partPatch: { arm_L_cheer: true, arm_R_cheer: true } });
+  actor.configure({ seq: 2, motionPreset: 'greet_wave' }, 100);
+  actor.sample(120, .02, {}, { gesture: 'idle', partPatch: idle });
+  assert.deepEqual(patches.at(-1), { arm_R_idle: true });
+  actor.configure({ seq: 3, props: { arm_R_wave: true, prop_floating_hearts_notes: true } }, 200);
+  actor.sample(3099, .02);
+  assert.equal(patches.length, 5);
+  actor.sample(3100, .02);
+  assert.deepEqual(patches.at(-1), { arm_L_idle: true });
+  actor.sample(3200, .02);
+  assert.deepEqual(patches.at(-1), { arm_both_heart: false });
+  actor.sample(3300, .02);
+  assert.equal(patches.length, 7);
+});
+
+test('director arm and costume choices supersede a blocked release', () => {
+  const { actor, patches } = fixture();
+  actor.configure({ seq: 1, mode: 'upper' }, 0);
+  actor.sample(10, .02, {}, { partPatch: { arm_L_cheer: true, arm_R_cheer: true } });
+  actor.configure({ seq: 2, props: { arm_L_thumbsup: true } }, 50);
+  actor.sample(100, .02, {}, { gesture: 'idle', partPatch: { arm_L_idle: true, arm_R_idle: true } });
+  actor.sample(3050, .02);
+  assert.deepEqual(patches.slice(1), [{ arm_L_thumbsup: true }, { arm_R_idle: true }]);
+});
+
+test('a bowl protects both hands including its opposite auto-arm', () => {
+  const { actor, patches } = fixture();
+  const { props } = JSON.parse(readFileSync(new URL('../src/characters/onigiri_mc/pack.json', import.meta.url)));
+  actor.setRigParts(new Set(), props);
+  const bowl = { prop_feast_bowl_plain: true };
+  actor.configure({ seq: 1, mode: 'upper', props: bowl }, 0);
+  const partPatch = { arm_L_cheer: true, arm_R_cheer: true };
+  actor.sample(2999, .02, {}, { partPatch });
+  assert.deepEqual(patches, [bowl]);
+  actor.sample(3000, .02, {}, { partPatch });
+  assert.deepEqual(patches.at(-1), partPatch);
+});
+
+function checkSettledEyes(actor, held, left, right, snapshot, at = 1000) {
+  let frame;
+  for (let t = at - 950; t <= at; t += 50) frame = actor.sample(t, .05, held, snapshot);
+  for (const [key, expected] of [['ParamEyeLOpen', left], ['ParamEyeROpen', right]]) {
+    assert.ok(Math.abs(frame.params[key] - expected) < .001,
+      `${key} at ${at} ms: expected ${expected}, got ${frame.params[key]}`);
+  }
+  return frame;
+}
+
+test('heart eyes preserve webcam blinks during and after director grace', () => {
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper', expression: 'heart_eyes' }, 0);
+  const held = { ParamEyeLOpen: .05, ParamEyeROpen: .05 };
+  for (const at of [1000, 4000]) {
+    const frame = checkSettledEyes(actor, held, .05, .05, undefined, at);
+    assert.equal(frame.allowAutoBlink, false);
+    assert.ok(frame.expressionParts.eye_L_alt_heart && frame.expressionParts.eye_R_alt_heart);
+  }
+});
+
+test('normal and heart channels preserve a full webcam blink and the right heart sprite', () => {
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper', leftEye: 'normal', rightEye: 'heart' }, 0);
+  const frame = checkSettledEyes(actor, { ParamEyeLOpen: 0, ParamEyeROpen: 0 }, 0, 0);
+  assert.equal(frame.expressionParts.eye_R_alt_heart, true);
+});
+
+test('both_heart gesture shows heart eyes without reopening a webcam blink', () => {
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper' }, 0);
+  const snapshot = { gesture: 'both_heart', expressionId: 'heart_eyes' };
+  const frame = checkSettledEyes(actor, { ParamEyeLOpen: 0, ParamEyeROpen: 0 }, 0, 0, snapshot);
+  assert.ok(frame.expressionParts.eye_L_alt_heart && frame.expressionParts.eye_R_alt_heart);
+});
+
+test('an explicit closed eye overrides only its own webcam eyelid', () => {
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper', leftEye: 'closed', rightEye: 'heart' }, 0);
+  const frame = checkSettledEyes(actor, { ParamEyeLOpen: 1, ParamEyeROpen: .1 }, 0, .1);
+  assert.equal(frame.expressionParts.eye_R_alt_heart, true);
+});
+
+test('manual and untracked eyes use composed openness while name reading stays attentive', () => {
+  const blink = { ParamEyeLOpen: 0, ParamEyeROpen: 0 };
+  for (const [mode, held, left, right] of [
+    ['manual', blink, 1, 1.05],
+    ['upper', undefined, 1, 1.05],
+    ['upper', { ParamEyeLOpen: 0 }, 0, 1.05],
+    ['upper', { ParamEyeROpen: .2 }, 1, .2],
+  ]) {
+    const { actor } = fixture();
+    actor.configure({ seq: 1, mode, leftEye: 'heart', rightEye: 'starry' }, 0);
+    checkSettledEyes(actor, held, left, right);
+  }
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper', leftEye: 'closed', rightEye: 'starry' }, 0);
+  actor.audio({ ...start, nameReading: true }, 0);
+  checkSettledEyes(actor, blink, 1, 1);
+});
+
+test('director amused and wink close and smoothly release over live camera eyes', () => {
+  for (const expression of ['amused', 'wink']) {
+    const { actor } = fixture();
+    actor.configure({ seq: 1, mode: 'face', expression }, 0);
+    for (let t = 0; t <= 800; t += 20) {
+      const { params: p } = actor.sample(t, .02, { ParamEyeLOpen: 1, ParamEyeROpen: 1 });
+      if (t === 300) assert.ok(p.ParamEyeLOpen < .1 && p.ParamEyeROpen > .99);
+      if (t === 500) assert.ok(p.ParamEyeLOpen > .2 && p.ParamEyeLOpen < .9);
+      if (t === 800) assert.ok(p.ParamEyeLOpen > .99);
+    }
+  }
+});
+
+test('camera mood settling waits for the last protected facial channel', () => {
+  for (const [expression, emotion, eye] of [['cry', 'touched', 'cry'], ['shocked', 'surprised', 'surprised']]) {
+    const { actor } = fixture();
+    actor.configure({ seq: 1, mode: 'face', expression, emotion }, 0);
+    const held = { ParamMouthOpenY: 0 };
+    assert.ok(actor.sample(2999, .02, held).expressionParts?.['eye_L_alt_' + eye]);
+    assert.equal(actor.sample(3000, .02, held).expressionParts, undefined);
+  }
+});
+
+test('happy glow reaches only the unprotected eye', () => {
+  for (const [key, side, free] of [['leftEye', 'L', 'R'], ['rightEye', 'R', 'L']]) {
+    const { actor } = fixture();
+    actor.configure({ seq: 1, mode: 'upper', [key]: 'money' }, 0);
+    const { params: p } = actor.sample(10, .02, {}, { faceParamOverrides: { ParamEyeStarry: .25 } });
+    assert.equal(p['ParamEye' + side + 'Starry'], 0);
+    assert.equal(p['ParamEye' + free + 'Starry'], .25);
+  }
+});
+
+test('external speech owns quiet rests, then releases to an explicit mouth or live jaw', () => {
+  const {actor} = fixture();
+  actor.configure({ mode: 'face', seq: 1, rightEye: 'heart' }, 0);
+  const held = { ParamMouthOpenY: .76, ParamMouthForm: -.4, ParamMouthX: .28, ParamMouthFunnel: .6,
+    ParamMouthPucker: .21, ParamCheekPuff: .35 };
+  const frames = (at, gesture) => {
+    let frame;
+    for (let i = 0; i < 20; i++) frame = actor.sample(at + i * 50, .05, held, gesture);
+    return frame;
+  };
+  const live = frames(0);
+  for (const [key, value] of Object.entries(held)) assert.ok(Math.abs(live.params[key] - value) < .001);
+  actor.configure({ seq: 2, mouth: 'cry_wavy' }, 1000);
+  assert.ok(frames(1000).expressionParts.mouth_alt_cry_wavy);
+  actor.audio({ ...start, level: 0, live: true }, 2000);
+  const rest = frames(2000);
+  assert.equal(rest.params.ParamMouthOpenY, 0);
+  assert.ok(rest.expressionParts.eye_R_alt_heart && !rest.expressionParts.mouth_alt_cry_wavy);
+  assert.ok(frames(3600).expressionParts.mouth_alt_cry_wavy); // audio-frame-timeout
+  actor.configure({ seq: 3, mouth: 'inherit' }, 4700);
+  assert.ok(Math.abs(frames(4800).params.ParamMouthOpenY - .76) < .001);
+  const wink = frames(8000, { faceParamOverrides: { ParamEyeLOpen: 0, ParamEyeLSmile: .85 } });
+  assert.ok(wink.expressionParts.eye_R_alt_heart && wink.params.ParamEyeLOpen < .01);
+  assert.equal(wink.allowAutoBlink, false);
+  assert.ok(frames(9100).allowAutoBlink);
+});
+
+test('Protocol 2 config accepts old presets, nested channels and top-level overrides without opening a camera', async t => {
+  const { actor } = fixture();
+  const camera = new StageCamera({}, () => {});
+  t.after(() => camera.dispose());
+  camera.tracker.start = () => assert.fail('config must not start capture');
+  async function config(seq, fields) {
+    const message = { type: 'AVATAR_STAGE_CONFIG', protocol: 2, seq, mode: 'upper', ...fields };
+    assert.ok(actor.configure(message, seq));
+    await camera.configure(actor.mode, message);
+  }
+  await config(1, { expression: 'heart_eyes' });
+  const legacy = actor.sample(1, .05).expressionParts;
+  assert.ok(legacy.eye_L_alt_heart && legacy.eye_R_alt_heart);
+  await config(2, { facialChannels: { leftEye: 'money', rightEye: 'cry', mouth: 'cry_wavy' },
+    autoGestureSwap: false, micLocked: true });
+  const nested = actor.sample(4000, .05, {}, { facialChannels: { leftEye: 'heart' } }).expressionParts;
+  assert.ok(nested.eye_L_alt_money && nested.eye_R_alt_cry && nested.mouth_alt_cry_wavy);
+  assert.equal(camera.trackingSnapshot().micLocked, true);
+  assert.equal(camera.trackingSnapshot().autoGestureSwap, false);
+  await config(4001, { leftEye: 'heart', rightEye: 'surprised', mouth: 'feast_drool',
+    facialChannels: { leftEye: 'money', mouth: 'cry_wavy' }, autoGestureSwap: true, micLocked: false });
+  const explicit = actor.sample(4002, .05).expressionParts;
+  assert.ok(explicit.eye_L_alt_heart && explicit.eye_R_alt_surprised && explicit.mouth_alt_feast_drool);
+  assert.equal(camera.trackingSnapshot().micLocked, false);
+  assert.equal(camera.trackingSnapshot().autoGestureSwap, true);
+  await config(4003, { expression: 'cry' });
+  const reset = actor.sample(4004, .05).expressionParts;
+  assert.ok(reset.eye_L_alt_cry && reset.eye_R_alt_cry && reset.mouth_alt_cry_wavy);
+});
+
+test('staggered eye and inherited mouth grace periods reacquire the camera independently at 3000 ms', () => {
+  let reconciles = 0;
+  const actor = new StagePerformance(() => {}, () => {}, () => reconciles++);
+  actor.configure({ seq: 1, mode: 'upper', leftEye: 'money' }, 100);
+  actor.configure({ seq: 2, rightEye: 'heart' }, 200);
+  actor.configure({ seq: 3, mouth: 'inherit' }, 300);
+  const cue = { facialChannels: { leftEye: 'cry', rightEye: 'cry', mouth: 'cry_wavy' } };
+  const frame = at => actor.sample(at, .05, {}, cue).expressionParts;
+  assert.ok(frame(3099).eye_L_alt_money);
+  assert.ok(frame(3100).eye_L_alt_cry && frame(3199).eye_R_alt_heart);
+  assert.ok(frame(3200).eye_R_alt_cry && !frame(3299).mouth_alt_cry_wavy);
+  assert.ok(frame(3300).mouth_alt_cry_wavy);
+  assert.equal(reconciles, 3);
+});
+
+for (const [kind, audio] of [
+  ['ordinary speech', { text: 'Welcome' }],
+  ['custom prerecorded clip', { durationMs: 3200, text: '' }],
+  ['live', { live: true, durationMs: 0 }],
+  ['name reading', { nameReading: true, text: 'Alice' }],
+  ['rejoin', { rejoin: true, timeMs: 450, expression: 'cry' }],
+]) {
+  test(kind + ' owns speech and quiet rests until interruption then restores the latest mouth', () => {
+    const { actor } = fixture();
+    actor.configure({ seq: 1, mode: 'upper', mouth: 'cry_wavy', leftEye: 'money' }, 0);
+    const sample = at => actor.sample(at, .05, { ParamMouthOpenY: .98 }, { facialChannels: { mouth: 'cry_wavy' } });
+    assert.ok(sample(0).expressionParts.mouth_alt_cry_wavy);
+    const cue = { ...start, durationMs: 2500, ...audio };
+    actor.audio(cue, 10);
+    const speaking = sample(60);
+    assert.ok(speaking.params.ParamMouthOpenY > .05);
+    assert.ok(!speaking.expressionParts?.mouth_alt_cry_wavy);
+    actor.configure({ seq: 2, mouth: 'feast_drool' }, 70);
+    actor.audio({ ...cue, status: 'playing', level: 0, timeMs: 600 }, 100);
+    for (let at = 100; at <= 550; at += 50) {
+      const f = sample(at);
+      assert.ok(!f.expressionParts?.mouth_alt_feast_drool && !f.expressionParts?.mouth_alt_cry_wavy);
+      if (at === 550) assert.equal(f.params.ParamMouthOpenY, 0);
+    }
+    actor.audio({ ...cue, status: 'interrupted' }, 560);
+    actor.audio({ ...cue, status: 'playing', timeMs: 800 }, 570);
+    const after = sample(600);
+    assert.ok(after.expressionParts.mouth_alt_feast_drool && after.expressionParts.eye_L_alt_money);
+  });
+}

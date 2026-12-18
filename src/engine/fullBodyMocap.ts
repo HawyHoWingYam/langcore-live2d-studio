@@ -63,6 +63,33 @@ function matrixToEulerDeg(m: Float32Array | number[]): { yaw: number; pitch: num
 
 export type ProjectionDetector = 'face' | 'hand' | 'pose';
 
+type XY = [number, number];
+const contours = {
+  oval: [10,338,284,389,454,397,379,400,152,176,150,172,234,162,54,109,10],
+  leftBrow: [70,63,105,66,107], rightBrow: [336,296,334,293,300],
+  leftEye: [33,160,158,133,153,144,33], rightEye: [362,385,387,263,373,380,362],
+  nose: [168,6,1,2], lipsOuter: [61,37,0,267,291,314,17,84,61],
+  lipsInner: [78,82,13,312,308,317,14,87,78], keyPoints: [1,33,263,61,291,152,468,473],
+};
+export type OverlayFaceContours = { [K in keyof typeof contours]: readonly XY[] };
+export interface OverlayHandLandmarks { side: 'L' | 'R'; points: readonly XY[] }
+export interface OverlayLandmarksSnapshot {
+  face?: OverlayFaceContours;
+  faceAt?: number;
+  hands?: readonly OverlayHandLandmarks[];
+  handsAt?: number;
+  pose?: readonly [number, number, number][];
+  poseAt?: number;
+}
+
+function faceContours(points: readonly Vec3Landmark[]): OverlayFaceContours {
+  const result = {} as OverlayFaceContours;
+  for (const key of Object.keys(contours) as (keyof OverlayFaceContours)[]) {
+    result[key] = contours[key].filter(i => points[i]).map(i => [points[i].x, points[i].y]);
+  }
+  return result;
+}
+
 export interface FullBodyStepResult {
   params: Partial<ParamValues> | null;
   telemetry: TrackingTelemetry;
@@ -74,6 +101,11 @@ export interface FullBodyStepResult {
     headRegion?: HeadRegion;
     focused?: boolean;
     frameAt: number;
+    calibrationGen?: number;
+    overlayLandmarks?: OverlayLandmarksSnapshot;
+    handObservations?: readonly HandObservation[];
+    poseObservation?: PoseObservation | null;
+    faceCue?: FaceCueObservation | null;
     face: boolean;
     hands?: ('L' | 'R')[];
     pose?: boolean;
@@ -146,8 +178,8 @@ export class FullBodyMocapTracker {
   private lastHandObs: HandObservation[] = [];
   private lastPoseObs: PoseObservation | null = null;
   private prevWristX = new Map<'L' | 'R', { x: number; t: number }>();
-  private prevArmL = 0;
-  private prevArmR = 0;
+  private prevArmL = NaN;
+  private prevArmR = NaN;
   private groovePhase = 0;
 
   private readonly gestureMachine = new GestureStateMachine();
@@ -378,8 +410,8 @@ export class FullBodyMocapTracker {
     this.lastHandObs = [];
     this.lastPoseObs = null;
     this.prevWristX.clear();
-    this.prevArmL = 0;
-    this.prevArmR = 0;
+    this.prevArmL = NaN;
+    this.prevArmR = NaN;
     this.groovePhase = 0;
     this.smoothed = {};
     this.filters.clear();
@@ -417,7 +449,7 @@ export class FullBodyMocapTracker {
     this.headGuide.reset();
     this.faceWindow.reset();
     this.prevWristX.clear();
-    this.prevArmL = this.prevArmR = 0;
+    this.prevArmL = this.prevArmR = NaN;
     this.groovePhase = 0;
     this.recalibrateRequired = markRecalibrate;
   }
@@ -429,6 +461,8 @@ export class FullBodyMocapTracker {
   public calibrateNeutral(): void {
     this.recalibrateRequired = false;
     this.calibration = { ...this.lastRawPose };
+    this.prevArmL = this.prevArmR = NaN;
+    this.filters.clear();
     this.degradedLevel = 'none';
     this.lowFpsSinceMs = 0;
   }
@@ -470,7 +504,7 @@ export class FullBodyMocapTracker {
     this.latestHandLandmarks = [];
     this.latestPoseLandmarks = [];
     this.latestFaceLandmarks = [];
-    this.prevArmL = this.prevArmR = 0;
+    this.prevArmL = this.prevArmR = NaN;
     this.filters.clear();
     this.smoothed = {};
     this.gestureMachine.reset();
@@ -497,7 +531,7 @@ export class FullBodyMocapTracker {
   public step(
     config: FaceTrackingConfig,
     options?: { petEyeCompensation?: boolean; availableParts?: ReadonlySet<string>; manualProjection?: boolean; skipOverlayLandmarks?: boolean;
-      frame?: VideoFrame; headRegion?: HeadRegion }
+      wantOverlayLandmarks?: boolean; calibrationGen?: number; frame?: VideoFrame; headRegion?: HeadRegion }
   ): FullBodyStepResult {
     const input = options?.frame ?? this.video;
     const needsFace = !this.detector || this.detector === 'face';
@@ -552,8 +586,8 @@ export class FullBodyMocapTracker {
           jawOpen: this.smoothed.ParamMouthOpenY ?? 0,
           eyeBlinkL: 1 - (this.smoothed.ParamEyeLOpen ?? 1),
           eyeBlinkR: 1 - (this.smoothed.ParamEyeROpen ?? 1),
-          handDetected: this.latestHandLandmarks.length > 0,
-          poseDetected: this.latestPoseLandmarks.length > 0,
+          handDetected: this.lastHandObs.length > 0,
+          poseDetected: !!this.lastPoseObs?.detected,
           handConfidence: this.lastHandObs.length > 0 ? 0.9 : 0,
           poseConfidence: this.lastPoseObs?.confidence ?? 0,
           degradedLevel: this.degradedLevel,
@@ -618,7 +652,8 @@ export class FullBodyMocapTracker {
     }
     const hasFace = Boolean(faceResult?.faceLandmarks && faceResult.faceLandmarks.length > 0);
     const facePoints = hasFace && faceResult ? faceResult.faceLandmarks[0] : [];
-    this.latestFaceLandmarks = options?.skipOverlayLandmarks ? [] :
+    const collectOverlay = options?.wantOverlayLandmarks ?? !options?.skipOverlayLandmarks;
+    this.latestFaceLandmarks = !collectOverlay ? [] :
       focused && region ? facePoints.map(p => toSourcePoint(p, region)) : facePoints;
 
     const mirrorSign = config.mirror ? -1 : 1;
@@ -626,6 +661,7 @@ export class FullBodyMocapTracker {
     const measurements: NonNullable<FullBodyStepResult['measurements']> = {
       ...(rotated && { recalibrateRequired: true }),
       frameAt: now,
+      calibrationGen: options?.calibrationGen,
       face: hasFace,
       params: {},
       detector: this.detector,
@@ -740,7 +776,10 @@ export class FullBodyMocapTracker {
         eyeWideAvg: (wideL + wideR) * 0.5,
         jawOpen: mouthOpenY,
         mouthFunnel: funnel,
-        smileAvg,
+        smileAvg, frownAvg, cheekPuff, mouthPucker: pucker,
+        browInnerUp: browUpInner, browDownAvg: (browDownL + browDownR) / 2,
+        eyeBlinkL: config.mirror ? blinkR : blinkL,
+        eyeBlinkR: config.mirror ? blinkL : blinkR,
       };
 
       target.ParamAngleX = yawDeg;
@@ -772,6 +811,11 @@ export class FullBodyMocapTracker {
       target.ParamCheek = cheek;
     }
 
+    const overlay: OverlayLandmarksSnapshot | undefined = collectOverlay ? {} : undefined;
+    if (overlay) measurements.overlayLandmarks = overlay;
+    if (needsFace) measurements.faceCue = faceCue;
+    if (overlay && hasFace) overlay.face = faceContours(this.latestFaceLandmarks);
+
     // --- 2. Interleaved GestureRecognizer (Hand 21-pt + Gesture, every 2 or 3 frames) ---
     const allowHand = config.enableHandTracking && this.gestureRecognizer !== null && this.degradedLevel !== 'face_only';
     const handInterval = this.degradedLevel === 'hand_throttled' ? 3 : 2;
@@ -796,22 +840,22 @@ export class FullBodyMocapTracker {
         this.lastHandObs = [];
       } else {
         const handsOut: HandObservation[] = [];
-        const lmLists: Vec3Landmark[][] = [];
+        const lmLists: Vec3Landmark[][] | undefined = collectOverlay ? [] : undefined;
         const count = gRes.landmarks?.length ?? 0;
         for (let i = 0; i < count; i++) {
           const lms = gRes.landmarks[i];
           const handedness = gRes.handedness?.[i]?.[0];
           if (manual && (!handedness || handedness.score < 0.55 || lms?.length < 21 ||
               !Number.isFinite(lms?.[0]?.x) || !Number.isFinite(lms?.[0]?.y))) continue;
-          lmLists.push(lms);
+          lmLists?.push(lms);
           const cat = gRes.gestures?.[i]?.[0];
           const handed = handedness?.categoryName ?? 'Right';
           const rawSide: 'L' | 'R' = handed === 'Left' ? 'L' : 'R';
           const side: 'L' | 'R' = config.mirror ? rawSide : rawSide === 'L' ? 'R' : 'L';
           const wristX = lms[0]?.x ?? 0.5;
-          const prev = this.prevWristX.get(side);
+          const prev = manual ? undefined : this.prevWristX.get(side);
           const velX = prev && now > prev.t ? (wristX - prev.x) / Math.max(0.016, (now - prev.t) / 1000) : 0;
-          this.prevWristX.set(side, { x: wristX, t: now });
+          if (!manual) this.prevWristX.set(side, { x: wristX, t: now });
           handsOut.push({
             side,
             gestureName: cat?.categoryName ?? 'None',
@@ -820,10 +864,16 @@ export class FullBodyMocapTracker {
             wristVelX: velX,
           });
         }
-        this.latestHandLandmarks = lmLists;
+        this.latestHandLandmarks = lmLists ?? [];
         this.lastHandObs = handsOut;
       }
-      measurements.hands = this.lastHandObs.map((hand) => hand.side);
+      if (gRes) {
+        measurements.hands = this.lastHandObs.map(hand => hand.side);
+        measurements.handObservations = this.lastHandObs;
+        if (overlay) overlay.hands = this.lastHandObs.map(({ side, landmarks }) => ({
+          side, points: landmarks.map(p => [p.x, p.y]),
+        }));
+      }
     } else if (!allowHand) {
       this.latestHandLandmarks = [];
       this.lastHandObs = [];
@@ -862,7 +912,8 @@ export class FullBodyMocapTracker {
         else this.headGuide.observe(hint, now);
       }
       if (plm && measurements.pose) {
-        this.latestPoseLandmarks = plm;
+        this.latestPoseLandmarks = collectOverlay ? plm : [];
+        if (overlay) overlay.pose = plm.map(p => [p.x, p.y, p.visibility ?? 1]);
         const lSh = plm[11];
         const rSh = plm[12];
         const lWr = plm[15];
@@ -901,9 +952,15 @@ export class FullBodyMocapTracker {
         const mappedArmL = config.mirror ? armRawR : armRawL;
         const mappedArmR = config.mirror ? armRawL : armRawR;
 
-        const armDelta = (Math.abs(mappedArmL - this.prevArmL) + Math.abs(mappedArmR - this.prevArmR)) / Math.max(0.02, dt);
-        this.prevArmL = mappedArmL;
-        this.prevArmR = mappedArmR;
+        const validL = visible(config.mirror ? 16 : 15);
+        const validR = visible(config.mirror ? 15 : 16);
+        const deltaL = validL && Number.isFinite(this.prevArmL) ? Math.abs(mappedArmL - this.prevArmL) : 0;
+        const deltaR = validR && Number.isFinite(this.prevArmR) ? Math.abs(mappedArmR - this.prevArmR) : 0;
+        const armDelta = (deltaL + deltaR) / Math.max(0.02, dt);
+        const positiveL = validL ? Math.max(0, mappedArmL) : 0;
+        const positiveR = validR ? Math.max(0, mappedArmR) : 0;
+        this.prevArmL = validL ? mappedArmL : NaN;
+        this.prevArmR = validR ? mappedArmR : NaN;
 
         const bodyRoll = clamp((normRoll - this.calibration.bodyRoll) * 0.9 * mirrorSign, -12, 12);
         const bodyPitch = clamp(rawPitch - this.calibration.bodyPitch, -10, 10);
@@ -938,17 +995,20 @@ export class FullBodyMocapTracker {
           detected: true,
           confidence: conf,
           shoulderY: shMidY,
+          shoulderYLeft: config.mirror ? rSh.y : lSh.y,
+          shoulderYRight: config.mirror ? lSh.y : rSh.y,
+          shoulderSpanNorm: shSpanPx / frameH,
           bodyBounceY: bounceY,
           bodyPitchDeg: bodyPitch,
-          armEnergy: clamp(armDelta * 0.25 + (Math.max(0, mappedArmL) + Math.max(0, mappedArmR)) * 0.35, 0, 1.5),
+          armEnergy: clamp(armDelta * 0.25 + (positiveL + positiveR) * 0.35, 0, 1.5),
         };
 
         target.ParamBodyAngleX = bodyYaw;
         target.ParamBodyAngleY = bodyPitch;
         target.ParamBodyAngleZ = bodyRoll;
         target.ParamBodyY = bounceY;
-        if (!manual || visible(config.mirror ? 16 : 15)) target.ParamArmL = mappedArmL;
-        if (!manual || visible(config.mirror ? 15 : 16)) target.ParamArmR = mappedArmR;
+        if (validL) target.ParamArmL = mappedArmL;
+        if (validR) target.ParamArmR = mappedArmR;
         // In a manual upper-body projection the operator never supplied a
         // foot position. Studio preview can still synthesize its dance steps.
         if (!manual || (config.poseMode === 'full' && visible(config.mirror ? 28 : 27))) target.ParamLegL = legL;
@@ -956,7 +1016,12 @@ export class FullBodyMocapTracker {
       } else {
         this.latestPoseLandmarks = [];
         this.lastPoseObs = null;
+        this.prevArmL = this.prevArmR = NaN;
       }
+      if (pRes) measurements.poseObservation = this.lastPoseObs ?? {
+        detected: false, confidence: 0, shoulderY: 0.6, bodyBounceY: 0, bodyPitchDeg: 0, armEnergy: 0,
+      };
+      else delete measurements.pose;
     } else if (!allowPose) {
       this.latestPoseLandmarks = [];
       this.lastPoseObs = null;
@@ -976,8 +1041,11 @@ export class FullBodyMocapTracker {
     }
 
     // --- 4. Gesture & Alive Hat State Machine ---
-    // Projection mode reserves discrete swaps and hat actions for the director.
+    // Stage combines all projection evidence on the main thread.
     const decision = manual ? null : this.gestureMachine.step(now, dt, this.lastHandObs, this.lastPoseObs, faceCue, {
+      handsFresh: measurements.handObservations !== undefined,
+      faceFresh: faceCue !== null,
+      maxObservationGapMs: 250,
       autoGestureSwap: config.autoGestureSwap,
       micLocked: config.micLocked,
       availableParts: options?.availableParts,
@@ -1027,8 +1095,8 @@ export class FullBodyMocapTracker {
         jawOpen: this.smoothed.ParamMouthOpenY ?? 0,
         eyeBlinkL: blinkL,
         eyeBlinkR: blinkR,
-        handDetected: this.latestHandLandmarks.length > 0,
-        poseDetected: this.latestPoseLandmarks.length > 0,
+        handDetected: this.lastHandObs.length > 0,
+        poseDetected: !!this.lastPoseObs?.detected,
         handConfidence: this.lastHandObs.length > 0 ? 0.92 : 0,
         poseConfidence: this.lastPoseObs?.confidence ?? 0,
         activeGesture: decision?.gesture,

@@ -40,6 +40,17 @@ test('distinguishes Korean finger heart, hollow two-hand heart, and Hana-Musubi 
     20: { x: 0.44, y: 0.68, z: 0 },
   });
   assert.equal(isKoreanFingerHeart(fingerHeart), true);
+  for (const [parts, locked, expected] of [
+    [['arm_R_finger_heart', 'arm_L_finger_heart'], false, 'arm_R_finger_heart'],
+    [['arm_R_finger_heart', 'arm_L_finger_heart'], true, 'arm_L_finger_heart'],
+    [['arm_L_finger_heart'], false, 'arm_L_finger_heart'], [[], false, null],
+  ]) {
+    const machine = new GestureStateMachine();
+    const step = t => machine.step(t, .1, [{ side: 'R', landmarks: fingerHeart }], null, null,
+      { autoGestureSwap: true, micLocked: locked, availableParts: new Set(parts) });
+    step(0);
+    assert.deepEqual(step(300).partPatch, expected ? { [expected]: true } : null);
+  }
   assert.equal(
     classifyHandsGesture([{ side: 'L', gestureName: 'None', gestureScore: 0, landmarks: fingerHeart }]),
     'finger_heart_L'
@@ -529,6 +540,28 @@ test('P2-4: FullBodyMocapTracker FPS watchdog degrades under <0.5fps stalls inst
   }
 });
 
+test('a held Victory reacquires the arm only on fresh evidence without restarting a concurrent wink', () => {
+  const machine = new GestureStateMachine();
+  const hands = [{ side: 'R', gestureName: 'Victory', gestureScore: .95,
+    landmarks: makeHandLandmarks({ 0: { x: .45, y: .23 } }) }];
+  const step = (at, handsFresh = true) => machine.step(at, .05, hands, null, { eyeBlinkR: .9 },
+    { handsFresh, autoGestureSwap: true, micLocked: false });
+  step(0);
+  assert.equal(step(279).faceCue, null);
+  assert.equal(step(280).faceCue, 'wink_R');
+  const both = step(300);
+  assert.equal(both.gesture, 'victory_R');
+  assert.deepEqual(both.partPatch, { arm_R_wave: true });
+  assert.equal(both.faceParamOverrides.ParamEyeLOpen, 0);
+  assert.equal(both.faceParamOverrides.ParamEyeROpen, 0);
+  machine.reconcileExternalOverride();
+  assert.equal(step(330, false).partPatch, null);
+  const again = step(360);
+  assert.equal(again.faceCue, 'wink_R');
+  assert.deepEqual(again.partPatch, both.partPatch);
+  assert.equal(step(400).partPatch, null);
+});
+
 test('P1-3 & P2-9: resolveExpressionParams resets hat params and MultiPendulumChain clamps strictly to [-1.2, 1.2]', () => {
   const shocked = EXPRESSION_PRESETS.find((e) => e.id === 'shocked');
   const neutral = EXPRESSION_PRESETS.find((e) => e.id === 'default');
@@ -560,4 +593,73 @@ test('P1-3 & P2-9: resolveExpressionParams resets hat params and MultiPendulumCh
   }
   const outputs = chain.getOutputs();
   assert.ok(outputs[0] >= -1.2 && outputs[0] <= 1.2);
+});
+
+test('Victory precedes cheer, waits for fresh evidence, re-applies and releases after 1.2s fresh absence', () => {
+  const machine = new GestureStateMachine();
+  const both = ['L', 'R'].map(side => ({ side, gestureName: 'Victory', gestureScore: .6,
+    landmarks: makeHandLandmarks({ 0: { x: .5, y: .32 } }) }));
+  assert.equal(classifyHandsGesture(both), 'both_victory');
+  assert.equal(classifyHandsGesture([both[1]]), 'victory_R');
+  const step = (at, hands, handsFresh = true) => machine.step(at, .1, hands, null, null,
+    { autoGestureSwap: true, micLocked: false, handsFresh });
+  step(0, both);
+  assert.equal(step(500, both, false).partPatch, null);
+  step(600, both);
+  step(700, both);
+  const commit = step(800, both);
+  assert.deepEqual(commit.partPatch, { arm_L_cheer: true, arm_R_cheer: true });
+  assert.equal(commit.faceParamOverrides.ParamEyeRStarry, 1);
+  machine.reconcileExternalOverride();
+  assert.deepEqual(step(900, both).partPatch, commit.partPatch);
+  for (let i = 1; i <= 11; i++) assert.equal(step(900 + i * 100, []).partPatch, null);
+  assert.equal(step(4000, [], false).gesture, 'both_victory');
+  const idle = step(4100, []);
+  assert.ok(idle.partPatch.arm_L_idle && idle.partPatch.arm_R_idle);
+  assert.equal(idle.partPatch.prop_floating_hearts_notes, false);
+  assert.equal(idle.expressionId, null);
+});
+
+test('alternating tracker ticks commit at 300 ms and release after 1200 ms of empty hands', t => {
+  const tracker = new FullBodyMocapTracker();
+  const cfg = createDefaultTrackingConfig({ enableHandTracking: true, enablePoseTracking: true });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  tracker.running = true;
+  tracker.faceLandmarker = { detectForVideo: () => ({ faceLandmarks: [] }) };
+  tracker.poseLandmarker = { detectForVideo: () => ({ landmarks: [] }) };
+  tracker.gestureRecognizer = { recognizeForVideo: () => now <= 400
+    ? { landmarks: [makeHandLandmarks()], gestures: [[{ categoryName: 'Victory', score: 1 }]] }
+    : { landmarks: [] } };
+  const events = [];
+  for (now = 50; now <= 1700; now += 50) {
+    const { decision } = tracker.step(cfg, { frame: { timestamp: now * 1000, displayWidth: 640, displayHeight: 480 } });
+    if (decision.partPatch) events.push([now, decision.gesture]);
+  }
+  assert.deepEqual(events, [[400, cfg.mirror ? 'victory_R' : 'victory_L'], [1600, 'idle']]);
+});
+
+test('facial cues debounce independently, freeze on skipped samples and release after neutral evidence', () => {
+  for (const [cue, fields, hold, channels] of [
+    ['shocked', { eyeWideAvg: .6, jawOpen: .55, mouthFunnel: .4 }, 250, { leftEye: 'surprised', rightEye: 'surprised' }],
+    ['surprised', { eyeWideAvg: .5, browInnerUp: .5 }, 300, { leftEye: 'starry', rightEye: 'starry' }],
+    ['cry', { browDownAvg: .6, frownAvg: .4 }, 380, { leftEye: 'cry', rightEye: 'cry', mouth: 'cry_wavy' }],
+    ['wink_L', { eyeBlinkL: .9 }, 280, {}], ['wink_R', { eyeBlinkR: .9 }, 280, {}],
+    ['shy', { mouthPucker: .75, jawOpen: .1 }, 320, { mouth: 'pout' }], ['happy', { smileAvg: .8 }, 280, {}],
+  ]) {
+    const machine = new GestureStateMachine();
+    const step = (t, face, faceFresh = true) => machine.step(t, .05, [], null, face,
+      { autoGestureSwap: true, micLocked: false, faceFresh });
+    step(0, fields);
+    assert.equal(step(hold - 1, fields).faceCue, null);
+    const result = step(hold, fields);
+    assert.equal(result.faceCue, cue);
+    assert.deepEqual(result.facialChannels, channels);
+    if (cue.startsWith('wink')) assert.equal(result.faceParamOverrides['ParamEye' + cue.at(-1) + 'Open'], 0);
+    if (cue === 'shocked') assert.ok(result.paramOverrides.ParamHatLift > 0);
+    step(hold + 1, {});
+    assert.equal(step(hold + 1001, {}, false).faceCue, cue);
+    assert.equal(step(hold + 1450, {}).faceCue, cue);
+    assert.equal(step(hold + 1451, {}).faceCue, null);
+  }
 });

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ProjectionInference } from '../src/engine/projectionInference.ts';
 import { StageCamera, StageObservations } from '../src/engine/stageCamera.ts';
+import { StagePerformance } from '../src/engine/stagePerformance.ts';
 import { FullBodyMocapTracker, hasAspectRatioChanged } from '../src/engine/fullBodyMocap.ts';
 import { createDefaultTrackingConfig } from '../src/types/live2d.ts';
 
@@ -437,13 +438,13 @@ test('an initially blank camera cannot hand control to a late arrival until the 
   tick(50, sample(20));
   assert.equal(state().face, true);
   assert.deepEqual(state().warning.split(','), ['low-fps', 'rearm:face']); // 20 Hz camera remains open.
-  assert.deepEqual(h.camera.sample(), {});
+  assert.deepEqual(h.camera.sample(), { ParamHatLift: 0, ParamHatTilt: 0, ParamHatOffsetX: 0 });
   await h.camera.configure('face', {});
   await h.camera.configure('face', { calibrate: true });
   assert.equal(worker.last('calibrate'), undefined);
   assert.match(h.reports.at(-1)[2].warning, /calibration-unavailable/);
   tick(50, sample(-11));
-  assert.deepEqual(h.camera.sample(), {});
+  assert.deepEqual(h.camera.sample(), { ParamHatLift: 0, ParamHatTilt: 0, ParamHatOffsetX: 0 });
   assert.equal(h.camera.mode, 'face');
   assert.equal(h.streams[0].track.stops, 0);
   await h.start();
@@ -466,7 +467,7 @@ test('missing first shoulders or face lock independently, absent hands cannot lo
       observation('face', { face: recovered || missing !== 'face', params: { ParamAngleX: recovered ? 11 : 5 } });
     };
     for (let at = 50; at < 1550; at += 50) frame(at);
-    assert.equal(data.held.ParamArmR, undefined);
+    assert.equal(data.held.ParamArmR, missing === 'pose' ? undefined : -0.8);
     // Do not poll status first. The very first positive response can itself
     // cross the deadline and must not slip in before the next warning tick.
     frame(1550, true);
@@ -613,6 +614,56 @@ test('manual rearm replaces only the expired pose owner, keeping healthy face an
   assert.equal(h.camera.sample().ParamArmL, 0.6);
   assert.equal(h.camera.sample().ParamLegR, 0.8);
   assert.deepEqual(h.camera.data.status(h.clock.now).rearm, []);
+});
+
+test('a replacement accepts its first pose after an aspect reset during preparation', async t => {
+  const h = await staleSlot(t, 'pose');
+  const rearm = h.camera.configure('upper', {});
+  await h.flush();
+  const next = h.workers[3];
+  h.video.videoWidth = 800;
+  h.video.resize();
+  next.ready();
+  await rearm;
+  assert.equal(next.last('reset-calibration').revision, next.last('configure').revision);
+  h.tick();
+  assert.equal(next.last('frame').calibrationGen, h.camera.calibrationGen);
+  assert.equal(h.camera.sample().ParamArmL, .6);
+});
+
+test('a hand replacement joins the generation calibrated by its live peers', async t => {
+  const h = await staleSlot(t, 'hand');
+  const rearm = h.camera.configure('upper', {});
+  await h.flush();
+  const next = h.workers[3];
+  h.tick();
+  await h.camera.configure('upper', { calibrate: true });
+  assert.ok(h.workers[0].last('calibrate'));
+  next.ready();
+  await rearm;
+  h.tick();
+  assert.equal(next.last('frame').calibrationGen, h.camera.calibrationGen);
+  assert.ok(h.camera.trackingSnapshot().leftHand);
+});
+
+test('mirror-only updates configure live workers now and the replacement once ready', async t => {
+  const h = await staleSlot(t, 'pose');
+  const rearm = h.camera.configure('upper', {});
+  await h.flush();
+  const [face, hand, next] = h.active();
+  await h.camera.configure('upper', { mirrored: false });
+  assert.equal(next.last('configure'), undefined);
+  assert.ok(!h.reports.some(([type]) => type === 'camera-error'));
+  for (const live of [face, hand]) assert.equal(live.last('configure').config.mirror, false);
+  h.tick();
+  assert.equal(h.camera.sample().ParamAngleX, 7);
+  next.ready();
+  await rearm;
+  assert.equal(next.last('configure').config.mirror, false);
+  assert.equal(next.last('configure').newSource, true);
+  h.tick();
+  h.tick();
+  assert.equal(h.camera.sample().ParamArmL, .6);
 });
 
 test('mode changes share one replacement and only the latest mode can arm it', async t => {
@@ -1241,7 +1292,7 @@ test('one hand and ankle can return on the same frame after a long exit with fac
     data.record({ frameAt, face: true, pose: true, hands, params }, 30, frameAt);
   sample(10, ['L', 'R'], { ParamArmL: 0.4, ParamLegL: 0.3 });
   for (let at = 110; at <= 2010; at += 100) sample(at, ['R'], { ParamArmL: -1, ParamLegR: 0.6 });
-  assert.equal(data.held.ParamArmL, 0.4);
+  assert.equal(data.held.ParamArmL, -1); // The pose wrist remains visible.
   assert.equal(data.held.ParamLegL, 0.3);
   assert.equal(data.held.ParamLegR, 0.6);
   assert.deepEqual(data.status(2010).rearm, []);
@@ -1479,3 +1530,306 @@ test('worker can omit face overlays while retaining measurements and releasing t
   tracker.faceWindow.reset();
   assert.deepEqual(canvas, { width: 0, height: 0 });
 });
+
+test('worker permit survives calibration, late results cannot change the new generation', async t => {
+  const { inference, workers, video, samples } = harness(t);
+  const ready = inference.prepare(true);
+  const worker = workers[0];
+  worker.ready();
+  await ready;
+  inference.configure(config());
+  inference.process(video, 0, true);
+  const old = worker.last('frame');
+  assert.equal(old.wantOverlayLandmarks, true);
+  inference.calibrate();
+  worker.result(old, sample(-9));
+  assert.equal(samples.length, 0);
+  assert.ok(inference.freeForFrame);
+  video.tick();
+  inference.process(video, 0);
+  const fresh = worker.last('frame');
+  assert.equal(fresh.calibrationGen, old.calibrationGen + 1);
+  assert.equal(fresh.wantOverlayLandmarks, false);
+  worker.result(fresh, { ...sample(7), frameAt: -1 });
+  assert.equal(samples[0][0].frameAt, fresh.at);
+  assert.equal(samples[0][0].calibrationGen, fresh.calibrationGen);
+});
+
+test('mapping changes never open or restart capture and fresh evidence controls gesture timing', async t => {
+  const h = harness(t);
+  await h.camera.configure('upper', { mirrored: false, micLocked: true, autoGestureSwap: false });
+  assert.equal(h.streams.length, 0);
+  await h.start('upper');
+  const worker = h.workers[0];
+  assert.equal(worker.last('configure').config.mirror, false);
+  await h.camera.configure('upper', { mirrored: true, micLocked: false, autoGestureSwap: true });
+  assert.equal(h.streams.length, 1);
+  assert.equal(worker.last('configure').config.mirror, true);
+  const hand = { side: 'L', gestureName: 'Victory', gestureScore: .9, landmarks: [{x:.3, y:.4}] };
+  function tick(fresh) {
+    h.video.tick(100);
+    worker.result(worker.last('frame'), { face: true, params: {ParamEyeLOpen: .6, ParamMouthOpenY: .42},
+      ...(fresh ? {hands:['L'], handObservations:[hand]} : {}) });
+  }
+  tick(true);
+  for (let i=0; i<5; i++) tick(false);
+  assert.equal(h.camera.sampleGestures().partPatch, null);
+  for (let i=0; i<4; i++) tick(true);
+  assert.deepEqual(h.camera.sampleGestures().partPatch, {arm_L:true});
+  assert.ok(h.camera.sample().ParamArmL > .5);
+  const state = h.camera.trackingSnapshot();
+  assert.equal(state.activeGesture, 'victory_L');
+  assert.equal(state.previewMode, 'skeleton');
+  assert.doesNotMatch(JSON.stringify(state), /landmarks/i);
+  h.clock.now += 251;
+  assert.equal(h.camera.sample().ParamEyeLOpen, undefined);
+});
+
+test('interleaved camera evidence commits after 300 ms and releases after 1200 ms', async t => {
+  const h = harness(t);
+  await h.start('upper');
+  const worker = h.workers[0];
+  const events = [];
+  for (let ms = 0; ms <= 1600; ms += 50) {
+    h.video.tick(50);
+    const hands = ms <= 300 ? [{ side: 'L', gestureName: 'Victory', gestureScore: 1, landmarks: [] }] : [];
+    worker.result(worker.last('frame'), { ...sample(), ...(ms % 100 ? {} : { handObservations: hands }) });
+    const snapshot = h.camera.sampleGestures();
+    if (snapshot.partPatch) events.push([ms, snapshot.gesture]);
+  }
+  assert.deepEqual(events, [[300, 'victory_L'], [1500, 'idle']]);
+});
+
+for (const command of [{ micLocked: true }, { autoGestureSwap: false }]) {
+  test('a committed gesture releases immediately on ' + Object.keys(command)[0], async t => {
+    const h = harness(t);
+    await h.start('upper');
+    const patches = [];
+    const actor = new StagePerformance(() => {}, p => patches.push(p));
+    actor.configure({ seq: 1, mode: 'upper' }, 0);
+    const hands = ['L', 'R'].map(side => ({ side, gestureName: 'Victory', gestureScore: 1, landmarks: [] }));
+    const tick = observations => {
+      h.video.tick(100);
+      const worker = h.workers[0];
+      worker.result(worker.last('frame'), { ...sample(), handObservations: observations });
+    };
+    for (let i = 0; i < 4; i++) tick(hands);
+    const commit = h.camera.sampleGestures();
+    actor.sample(h.clock.now, .02, {}, commit);
+    assert.equal(commit.expressionId, 'surprised');
+    assert.deepEqual(patches, [{ arm_L_cheer: true, arm_R_cheer: true }]);
+    actor.configure({ seq: 2, ...command }, h.clock.now);
+    await h.camera.configure('upper', command);
+    if (!command.micLocked) tick([]); // A detector may finish before the next render.
+    const release = h.camera.sampleGestures();
+    assert.equal(release.expressionId, null);
+    actor.sample(h.clock.now, .02, {}, release);
+    assert.equal(patches.length, 2);
+    const patch = patches[1];
+    assert.ok(patch.arm_L_idle && patch[command.micLocked ? 'arm_R' : 'arm_R_idle']);
+    assert.equal(patch.prop_floating_hearts_notes, false);
+    assert.equal(patch.arm_both_heart_hollow, false);
+    for (let i = 0; i < 17; i++) tick([]);
+    assert.equal(h.camera.sampleGestures().partPatch, null);
+  });
+}
+
+test('newer hand-only motion survives a delayed pose and uses the last valid shoulder', () => {
+  const data = new StageObservations('upper', 0);
+  const record = (frameAt, m) => data.record({ frameAt, params: {}, face: false, ...m }, 30, 150);
+  record(50, { detector: 'pose', pose: true, poseObservation: {detected:true, shoulderY:.4, shoulderSpanNorm:.2} });
+  record(130, { detector: 'hand', handObservations: [{ side:'R', landmarks:[{x:.5,y:.5}] }] });
+  assert.ok(Math.abs(data.held.ParamArmR + .4) < .001);
+  record(100, { detector:'pose', pose:true, params:{ParamArmR:1, ParamArmL:.5} });
+  assert.ok(Math.abs(data.held.ParamArmR + .4) < .001);
+  assert.equal(data.held.ParamArmL, .5);
+});
+
+test('invisible pose wrists neither power a dance nor create a reacquisition spike', () => {
+  const tracker = new FullBodyMocapTracker();
+  tracker.running = true;
+  tracker.detector = 'pose';
+  const points = Array.from({ length: 33 }, () => ({x:.5,y:.5,z:0,visibility:1}));
+  points[11].x = .65;
+  points[12].x = .35;
+  tracker.poseLandmarker = { detectForVideo: () => ({ landmarks: [points] }) };
+  let timestamp = 0;
+  const step = () => tracker.step(config(true), { manualProjection: true, wantOverlayLandmarks:false,
+    frame: { timestamp: timestamp += 33000, displayWidth:640, displayHeight:480 } }).measurements;
+  step();
+  Object.assign(points[15], { visibility:.1, y:-2 });
+  Object.assign(points[16], { visibility:1, x:NaN });
+  const lost = step();
+  assert.equal(lost.poseObservation.armEnergy, 0);
+  assert.equal(lost.params.ParamArmL, undefined);
+  assert.equal(lost.params.ParamArmR, undefined);
+  assert.equal(lost.overlayLandmarks, undefined);
+  Object.assign(points[15], { visibility:1, y:.9 });
+  assert.equal(step().poseObservation.armEnergy, 0);
+});
+
+test('cropped face overlay uses full-frame coordinates and cue evidence is independent of preview', () => {
+  const tracker = new FullBodyMocapTracker();
+  tracker.running = true;
+  tracker.detector = 'face';
+  const points = Array.from({ length: 478 }, () => ({ x:.25, y:.5, z:0 }));
+  tracker.faceWindow.sample = () => ({});
+  tracker.faceLandmarker = { detectForVideo: () => ({
+    faceLandmarks: [points], faceBlendshapes: [{ categories: [{categoryName:'eyeBlinkRight',score:.9}] }],
+  }) };
+  for (const wantOverlayLandmarks of [true, false]) {
+    const m = tracker.step({ ...config(true), mirror: true }, {
+      manualProjection: true, wantOverlayLandmarks, skipOverlayLandmarks: !wantOverlayLandmarks,
+      frame: { timestamp: wantOverlayLandmarks ? 33000 : 66000, displayWidth:800, displayHeight:400 },
+      headRegion: { x:200, y:80, size:160, width:800, height:400 },
+    }).measurements;
+    assert.equal(m.faceCue.eyeBlinkL, .9);
+    assert.equal(m.faceCue.eyeBlinkR, 0);
+    assert.equal(Object.keys(m.faceCue).length, 11);
+    if (wantOverlayLandmarks) assert.deepEqual(m.overlayLandmarks.face.oval[0], [.3,.4]);
+    else assert.equal(m.overlayLandmarks, undefined);
+    assert.equal(m.handObservations, undefined);
+    assert.equal(m.poseObservation, undefined);
+  }
+});
+
+test('a skipped detector differs from a fresh empty result without preview', () => {
+  const tracker = new FullBodyMocapTracker();
+  tracker.running = true;
+  tracker.faceLandmarker = { detectForVideo: () => ({faceLandmarks:[]}) };
+  tracker.poseLandmarker = { detectForVideo: () => ({landmarks:[]}) };
+  tracker.gestureRecognizer = { recognizeForVideo: () => ({landmarks:[]}) };
+  const step = timestamp => tracker.step(config(true), { manualProjection:true, wantOverlayLandmarks:false,
+    frame:{ timestamp, displayWidth:640, displayHeight:480 } }).measurements;
+  const first = step(33000), second = step(66000);
+  assert.equal(first.poseObservation.detected, false);
+  assert.equal(first.handObservations, undefined);
+  assert.equal(second.poseObservation, undefined);
+  assert.deepEqual(second.handObservations, []);
+  assert.equal(second.faceCue, null);
+});
+
+test('alternating hand workers share one velocity history, overlay timestamps expire and never enter tracking', async t => {
+  const h = harness(t, true, 12);
+  await h.start('upper');
+  const [face, first, pose, second] = h.workers;
+  let overlay;
+  h.camera.preview.capture = (_, tracking, mirror, o) => {
+    assert.doesNotMatch(JSON.stringify(tracking()), /landmarks|keyPoints|wristVelX/i);
+    overlay = structuredClone(o);
+  };
+  h.camera.setPreview(true, 'desk');
+  function tick() {
+    h.video.tick(33);
+    const frame = face.last('frame');
+    assert.equal(frame.wantOverlayLandmarks, true);
+    face.result(frame);
+    const body = pose.last('frame');
+    if (body && !body.frame.closes) pose.result(body, {face:false, pose:true, params:{}});
+  }
+  const observed = (worker, x) => worker.result(worker.last('frame'), {face:false, hands:['R'], params:{},
+    handObservations:[{ side:'R', landmarks:[{x,y:.4}], wristVelX:-9 }],
+    overlayLandmarks: { hands:[{side:'R',points:[[x,.4]]}] } });
+  tick(); tick();
+  observed(first,.4);
+  assert.equal(h.camera.hands[0].wristVelX, 0);
+  tick(); tick(); tick();
+  observed(second,.499);
+  assert.ok(Math.abs(h.camera.hands[0].wristVelX - 1) < .001);
+  tick();
+  assert.equal(overlay.hands[0].side, 'R');
+  for (let i=0; i<11; i++) tick();
+  assert.equal(overlay.hands, undefined);
+});
+
+test('main-thread fallback uses the same capture clock, gesture decisions and calibration boundary', async t => {
+  const { camera, clock, video } = harness(t);
+  camera.inference = null;
+  const tracker = camera.tracker;
+  tracker.start = async () => { tracker.running = true; video.srcObject = fakeStream(); };
+  tracker.resetProjectionMode = () => true;
+  tracker.step = (_, options) => ({
+    telemetry:{fps:30}, measurements:{
+      ...sample(), frameAt:clock.now, calibrationGen:options.calibrationGen, pose:true,
+      faceCue:{smileAvg:.9}, handObservations:[{side:'R',gestureName:'Victory',gestureScore:1,landmarks:[]}],
+    },
+  });
+  await camera.configure('upper', {startCamera:true});
+  for (let i=0; i<4; i++) video.tick(100);
+  const snap = camera.sampleGestures();
+  assert.equal(snap.at, clock.now);
+  assert.equal(snap.faceCue, 'happy');
+  assert.deepEqual(snap.partPatch, {arm_R_wave:true});
+  const gen = camera.calibrationGen;
+  await camera.configure('upper', {calibrate:true});
+  assert.equal(camera.sampleGestures(), null);
+  camera.accept({ ...sample(-10), frameAt:clock.now+1, calibrationGen:gen }, 30, 0);
+  assert.equal(camera.sample().ParamAngleX, 3);
+  video.tick(100);
+  assert.equal(camera.sampleGestures().faceCue, null);
+});
+
+for (const path of ['worker', 'parallel', 'main']) {
+  test(path + ' maps hand and pose arms independently and rejects late, stale and previous-generation gestures', async t => {
+    const h = harness(t, path === 'parallel');
+    const { camera, clock, video, workers } = h;
+    let evidence;
+    if (path === 'main') {
+      camera.inference = null;
+      camera.tracker.start = async () => { camera.tracker.running = true; video.srcObject = fakeStream(); };
+      camera.tracker.resetProjectionMode = () => true;
+      camera.tracker.step = (_, opts) => ({
+        telemetry: { fps: 30 },
+        measurements: { ...evidence, frameAt: clock.now, calibrationGen: opts.calibrationGen },
+      });
+    }
+    await h.start('upper');
+    const hand = { side: 'L', landmarks: [{ x: .32, y: .25 }], gestureName: 'Victory', gestureScore: .95 };
+    function tick(fields) {
+      evidence = { ...sample(), ...fields };
+      // Parallel inference alternates pose and hand slots on successive camera frames.
+      if (path === 'parallel') {
+        video.tick(50);
+        workers[0].result(workers[0].last('frame'), sample());
+      }
+      video.tick(path === 'parallel' ? 50 : 100);
+      for (const [index, worker] of workers.entries()) {
+        const frame = worker.last('frame');
+        if (!frame || frame.frame.closes) continue;
+        if (path !== 'parallel') worker.result(frame, evidence);
+        else if (index === 0) worker.result(frame, sample());
+        else if (index === 1) worker.result(frame, { face: false, params: {}, handObservations: fields.handObservations });
+        else worker.result(frame, { face: false, params: fields.params ?? {}, pose: fields.pose });
+      }
+    }
+    for (let i = 0; i < 4; i++) tick({ handObservations: [hand] });
+    const raised = camera.sample().ParamArmL;
+    assert.ok(raised > .9);
+    assert.deepEqual(camera.sampleGestures().partPatch, { arm_L: true });
+    const late = { face: false, handObservations: [{ ...hand, landmarks: [{ x: .32, y: .94 }] }],
+      detector: path === 'parallel' ? 'hand' : undefined, params: {}, frameAt: clock.now - 1 };
+    camera.accept(late, 30, 0);
+    assert.equal(camera.sample().ParamArmL, raised);
+    tick({ pose: true, params: { ParamArmR: -.65 } });
+    assert.equal(camera.sample().ParamArmR, -.65);
+    const gen = camera.calibrationGen;
+    await camera.configure('upper', { calibrate: true });
+    assert.ok(camera.calibrationGen > gen);
+    camera.accept({ ...late, calibrationGen: gen, frameAt: clock.now + 1 }, 30, 0);
+    assert.equal(camera.sampleGestures(), null);
+    assert.equal(camera.sample().ParamArmL, raised);
+    const mirrored = !camera.cfg.mirror;
+    await camera.configure('upper', { mirrored });
+    assert.equal(camera.cfg.mirror, mirrored);
+    assert.equal(camera.hands.length, 0);
+    camera.sampleGestures(); // consume the previous arm release
+    const at = clock.now + 1;
+    clock.now = at + 251;
+    camera.accept({ ...late, frameAt: at, calibrationGen: camera.calibrationGen }, 30, 0);
+    assert.equal(camera.sampleGestures(), null);
+    assert.equal(camera.trackingSnapshot().activeGesture, null);
+    tick({ handObservations: [{ ...hand, side: 'R' }] });
+    assert.equal(camera.sampleGestures().partPatch, null);
+    assert.ok(camera.sample().ParamArmR > .9);
+  });
+}

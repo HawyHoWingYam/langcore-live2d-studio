@@ -33,16 +33,17 @@ self.onmessage = async ({ data }) => {
         const frame = data.frame as VideoFrame;
         try {
           if (config && data.revision === revision) {
-            const result = tracker.step(config, { manualProjection: true, skipOverlayLandmarks: true, petEyeCompensation: true,
+            const result = tracker.step(config, { manualProjection: true, wantOverlayLandmarks: data.wantOverlayLandmarks === true,
+              calibrationGen: data.calibrationGen, petEyeCompensation: true,
               frame, headRegion: data.headRegion });
-            respond({ type: 'result', revision, at: data.at, measurements: result.measurements });
-          } else respond({ type: 'result', revision: data.revision, at: data.at });
+            respond({ type: 'result', revision, at: data.at, calibrationGen: data.calibrationGen, measurements: result.measurements });
+          } else respond({ type: 'result', revision: data.revision, at: data.at, calibrationGen: data.calibrationGen });
         } finally { frame.close(); }
         break;
       }
     }
   } catch (error) {
     console.error('Stage tracking', error);
-    respond({ type: 'error', reason: 'tracking-error', revision: data.revision, at: data.at });
+    respond({ type: 'error', reason: 'tracking-error', revision: data.revision, at: data.at, calibrationGen: data.calibrationGen });
   }
 };

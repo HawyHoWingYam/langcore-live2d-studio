@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { resolveFacialComposition } from '../src/engine/expressionCompositor.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
@@ -42,7 +43,7 @@ test('chewing is confined to an explicit silent cue. A real output retains contr
   assert.equal(a.pose.ParamMouthOpenY, 0);
 });
 
-test('automatic broad expressions settle, explicit eyes survive sunglasses, mouth replacements stay off', () => {
+test('automatic broad expressions settle, explicit eyes survive sunglasses, independent cry mouth follows the expression', () => {
   const a = actor();
   let displayed;
   const stage = new StageAppearance(props, { style: {} }, parts => { displayed = parts; });
@@ -51,7 +52,7 @@ test('automatic broad expressions settle, explicit eyes survive sunglasses, mout
   const first = a.sample(60, 0.016);
   stage.prepare(first.params, 0.75, first.expressionParts);
   assert.ok(displayed.eye_L_alt_cry.visible);
-  assert.ok(!displayed.mouth_alt_cry_wavy.visible);
+  assert.ok(displayed.mouth_alt_cry_wavy.visible);
   stage.show({ prop_party_shades: true });
   assert.ok(!displayed.eye_L_alt_cry.visible && !displayed.eye_R_iris.visible);
   stage.show({ prop_party_shades: false });
@@ -90,7 +91,10 @@ test('camera takeover frees eyes and both wrists without restoring a stale costu
   stage.track(true, false);
   assert.ok(!stage.parts.prop_party_shades.visible && stage.parts.arm_both_heart_glow.visible);
   stage.track(true, true);
+  assert.ok(!stage.parts.arm_both_heart_glow.visible);
   stage.show(pose);
+  assert.ok(stage.parts.arm_both_heart_glow.visible);
+  stage.show({ arm_both_heart_glow: false });
   stage.track(false, false);
   assert.ok(!stage.parts.arm_both_heart_glow.visible && !stage.parts.prop_party_shades.visible);
   assert.ok(stage.parts.arm_L.visible && stage.parts.arm_R.visible);
@@ -707,11 +711,42 @@ test('parseRigManifest preserves optional gripAnchor metadata and reconciles PRO
   assert.ok(Math.abs(diagonal - Math.hypot(fan.meta.bounds.w, fan.meta.bounds.h)) < 0.02);
 });
 
+test('onigiri_mc v2.2 left and right glove reaches agree within 2 px at the 95th percentile', t => {
+  const { parts } = rig();
+  const gloveReach = (id, shoulder) => {
+    const arm = parts.find(p => p.id === id);
+    assert.ok(arm, id);
+    assert.deepEqual(arm.pivot, shoulder, id);
+    const distances = loadPartSamples(arm, 1).pts.filter(p => p.isWhite).map(p => p.d);
+    assert.ok(distances.length > 0, `${id} has no white glove pixels`);
+    distances.sort((a, b) => a - b);
+    return distances[Math.ceil(distances.length * 0.95) - 1];
+  };
+
+  for (const [left, right] of [
+    ['arm_L', 'arm_R_wave'],
+    ['arm_L_thumbsup', 'arm_R_thumbsup'],
+    ['arm_L_cheer', 'arm_R_cheer'],
+    ['arm_L_idle', 'arm_R_idle'],
+  ]) {
+    const reachL = gloveReach(left, [639.5, 571.6]);
+    const reachR = gloveReach(right, [225.9, 571.6]);
+    const diff = Math.abs(reachL - reachR);
+    t.diagnostic(`${left} ${reachL.toFixed(3)} px, ${right} ${reachR.toFixed(3)} px, diff ${diff.toFixed(3)} px`);
+    assert.ok(diff <= 2.0, `${left} and ${right} differ by ${diff} px`);
+  }
+  for (const id of ['arm_L_idle', 'arm_R_idle']) {
+    assert.ok(parts.find(p => p.id === id).bounds.h < 220, `${id} must be shorter than 220 px`);
+  }
+});
+
 test('idle gloves stay outside the face at full negative arm input', async t => {
-  for (const scale of [1, 0.76]) await t.test('sleeve scale ' + scale, async t => {
-    const data = rig();
-    const arms = data.parts.filter(p => ['arm_L_idle', 'arm_R_idle'].includes(p.id));
-    assert.equal(arms.length, 2);
+  const data = rig();
+  const arms = data.parts.filter(p => ['arm_L_idle', 'arm_R_idle'].includes(p.id));
+  assert.equal(arms.length, 2);
+  // Only legacy sleeves need a synthetic shrink. The v2.2 sleeves are already normalized.
+  const scales = arms.every(arm => arm.bounds.h >= 220) ? [1, 0.76] : [1];
+  for (const scale of scales) await t.test('sleeve scale ' + scale, async t => {
     if (scale < 1) {
       data.parts.find(p => p.id === 'arm_L_cheer').gripAnchor = [719.2, 480.3];
       for (const { bounds, pivot } of arms) {
@@ -773,11 +808,106 @@ test('pose tags invalidate the rig hash while untagged rigs retain their legacy 
   const data = rig();
   for (const p of data.parts) delete p.poseTag;
   const hash = () => parseRigManifest(data, 'onigiri_mc').contentHash;
-  assert.equal(hash(), '9182b75d');
+  assert.equal(hash(), 'e9bf9d11');
   const arm = data.parts.find(p => p.id === 'arm_L_idle');
   arm.poseTag = 'idle';
   const idle = hash();
-  assert.notEqual(idle, '9182b75d');
+  assert.notEqual(idle, 'e9bf9d11');
   arm.poseTag = 'wave';
   assert.notEqual(hash(), idle);
+});
+
+test('director patches cannot disable the parameter-driven closed eye layers', () => {
+  const stage = new StageAppearance(props, { style: {} }, () => {});
+  stage.load(rig());
+  stage.show({ eye_L_closed: false, eye_R_closed: false, arm_L_cheer: true });
+  assert.ok(stage.parts.eye_L_closed.visible && stage.parts.eye_R_closed.visible);
+  assert.ok(stage.parts.arm_L_cheer.visible);
+});
+
+test('paired arms suspend only hand props and restore them with explicit arm choices', () => {
+  const stage = new StageAppearance(props, { style: {} }, () => {});
+  stage.load(rig());
+  stage.track(true, true);
+  stage.show({ prop_glowstick_L: true, prop_glowstick_R: true, prop_floating_hearts_notes: true });
+  stage.show({ arm_both_onigiri: true });
+  const frame = { ...createDefaultParams(), ParamArmL: 1, ParamArmR: 1 };
+  stage.prepare(frame, 1);
+  assert.deepEqual([frame.ParamArmL, frame.ParamArmR], [0, 0]);
+  assert.ok(!stage.parts.prop_glowstick_L.visible && !stage.parts.prop_glowstick_R.visible);
+  assert.ok(stage.parts.prop_floating_hearts_notes.visible);
+  stage.show({ prop_glowstick_L: false });
+  stage.show({ arm_R_wave: true });
+  assert.ok(stage.parts.arm_R_wave.visible && stage.parts.prop_glowstick_R.visible);
+  assert.ok(!stage.parts.prop_glowstick_L.visible);
+  stage.show({ arm_both_heart_hollow: true });
+  stage.show({ prop_glowstick_L: true });
+  assert.ok(stage.parts.prop_glowstick_R.visible && !stage.parts.arm_both_heart_hollow.visible);
+});
+
+test('only the active alt eye moves its blush and starry invalidates the reused frame independently', async t => {
+  const { part, stage, engine, Live2DPhysicsEngine } = await geometry(t);
+  const physics = new Live2DPhysicsEngine();
+  const p = createDefaultParams();
+  const render = patch => {
+    const frame = physics.update(.016, p, stagePhysics, false);
+    stage.prepare(frame, .75, patch);
+    engine.render(frame, stageView);
+    return frame;
+  };
+  render();
+  const x = side => meshBounds(part('blush_' + side)).minX;
+  const left = x('L'), right = x('R');
+  p.ParamEyeRStarry = 1;
+  render({ eye_L_alt_heart: true });
+  assert.ok(Math.abs(x('L') - left) > 5);
+  assert.ok(Math.abs(x('R') - right) < .1);
+  assert.ok(engine.shouldDeformFrame(p));
+  assert.equal(engine.lastEyeRStarry, 1);
+  delete p.ParamEyeRStarry;
+  assert.equal(render().ParamEyeRStarry, undefined);
+  assert.equal(engine.lastEyeRStarry, 0);
+});
+
+test('parsed manifest drives per-eye opacity, unilateral blush, mouth recovery and paired hand props through WebGL', async t => {
+  const manifest = parseRigManifest(rig(), 'onigiri_mc');
+  const { stage, engine, part } = await geometry(t, manifest);
+  const render = channels => {
+    const { paramOverrides, partPatch } = resolveFacialComposition({ manifest, ...channels });
+    const frame = { ...createDefaultParams(), ParamEyeStarry: .45, ...paramOverrides };
+    stage.prepare(frame, .75, partPatch);
+    engine.render(frame, stageView);
+  };
+  for (const side of ['L', 'R']) for (const layer of ['closed', 'starry']) {
+    assert.equal(part('eye_' + side + '_' + layer).meta.opacity, 1);
+  }
+  render({ leftEye: 'starry', rightEye: 'normal' });
+  assert.equal(part('eye_L_starry').liveOpacity, 1);
+  assert.equal(part('eye_R_starry').liveOpacity, 0);
+  render({ leftEye: 'normal', rightEye: 'starry' });
+  assert.equal(part('eye_L_starry').liveOpacity, 0);
+  assert.equal(part('eye_R_starry').liveOpacity, 1);
+  const blush = side => meshBounds(part('blush_' + side)).minX;
+  const left = blush('L'), right = blush('R');
+  const face = { leftEye: 'closed', rightEye: 'heart', mouth: 'cry_wavy' };
+  render(face);
+  assert.ok(part('eye_L_closed').liveOpacity > .95);
+  assert.equal(part('eye_R_closed').liveOpacity, 0);
+  assert.ok(part('eye_R_alt_heart').meta.visible && part('eye_R_alt_heart').liveOpacity > .95);
+  assert.ok(Math.abs(blush('L') - left) < .1 && Math.abs(blush('R') - right) > 5);
+  assert.ok(part('mouth_alt_cry_wavy').meta.visible && part('mouth_alt_cry_wavy').liveOpacity > .9);
+  assert.equal(part('mouth_cavity').liveOpacity, 0);
+  render({ ...face, suppressAltMouth: true });
+  assert.ok(!part('mouth_alt_cry_wavy').meta.visible && part('mouth_cavity').liveOpacity > 0);
+  render(face);
+  assert.ok(part('mouth_alt_cry_wavy').meta.visible && part('mouth_cavity').liveOpacity === 0);
+  stage.show({ prop_glowstick_L: true, prop_glowstick_R: true });
+  stage.show({ arm_both_heart_glow: true });
+  render(face);
+  assert.ok(part('arm_both_heart_glow').meta.visible);
+  for (const side of ['L', 'R']) assert.ok(!part('prop_glowstick_' + side).meta.visible);
+  stage.show({ arm_R_wave: true });
+  render(face);
+  assert.ok(!part('arm_both_heart_glow').meta.visible && part('arm_R_wave').meta.visible);
+  for (const side of ['L', 'R']) assert.ok(part('prop_glowstick_' + side).meta.visible);
 });

@@ -2,7 +2,11 @@ import { EXPRESSION_PRESETS, PARAM_DEFINITIONS, createDefaultParams, type ParamI
 import type { AgentKeyframe } from '../types/agentDriver.ts';
 import { compileAgentKeyframes, getKeyframesDurationSec } from './agentTimeline.ts';
 import { buildStageMouthMarks, stageMouth, type StageSegment } from './stageSpeech.ts';
-import type { CameraCommand } from './stageCamera.ts';
+import { arePartPatchesEqual, createEmptyFacialChannels, expandPresetToFacialChannels,
+  inheritChannel, mergeChannelLayer, parseEyeChannelInput, parseMouthChannelInput, resolveFacialComposition,
+  selectChannel, type CompositeChannelState, type FacialValues } from './expressionCompositor.ts';
+import type { CharacterPropSpec } from '../characters/types.ts';
+import type { CameraCommand, StageCameraGestureSnapshot } from './stageCamera.ts';
 
 export type StageMode = 'auto' | 'manual' | 'live' | 'face' | 'upper' | 'full';
 export const usesCamera = (mode: StageMode) => mode === 'face' || mode === 'upper' || mode === 'full';
@@ -17,7 +21,12 @@ interface Acting {
   props?: Record<string, boolean>;
 }
 
-export interface StageConfig extends Acting, CameraCommand {
+type Channel = keyof CompositeChannelState;
+const armChannel = (id: string) => id.startsWith('arm_L') ? 'leftArm' : id.startsWith('arm_R') ? 'rightArm'
+  : id.startsWith('arm_both_') ? 'pairedArms' : undefined;
+type FacialInput = { [K in keyof FacialValues]?: FacialValues[K] | 'inherit' | null };
+export interface StageConfig extends Acting, CameraCommand, FacialInput {
+  facialChannels?: FacialInput;
   seq: number;
   /** A manual static pose also supersedes an older gesture. */
   replaceGesture?: boolean;
@@ -195,6 +204,19 @@ export class StagePerformance {
   private style = styles.lively;
   private expression = '';
   private expressionAt = 0;
+  private manual = createEmptyFacialChannels();
+  private manualChannelUntil: Record<Channel, number> = {
+    leftEye: 0, rightEye: 0, mouth: 0, leftArm: 0, rightArm: 0, pairedArms: 0, hat: 0,
+  };
+  private autoGestureSwap = true;
+  private expressionParts?: Record<string, boolean>;
+  private lastPatch?: Record<string, boolean>;
+  private pendingRelease?: Record<string, boolean>;
+  private directorParts = new Set<string>();
+  private reconcile?: () => void;
+  private wasReading = false;
+  private availableParts = new Set(EXPRESSION_PRESETS.flatMap(p => Object.keys(p.partOverrides ?? {})));
+  private props: readonly CharacterPropSpec[] = [];
   private necklessFollow = false;
   private phraseEnergy = 0;
   private gaze = { x: 0, y: 0 };
@@ -203,9 +225,118 @@ export class StagePerformance {
   private report: EventSink;
   private showParts: (parts: Record<string, boolean> | null) => void;
 
-  constructor(report: EventSink, showParts: (parts: Record<string, boolean> | null) => void) {
+  constructor(report: EventSink, showParts: (parts: Record<string, boolean> | null) => void, reconcile?: () => void) {
+    this.reconcile = reconcile;
     this.report = report;
     this.showParts = showParts;
+  }
+
+  setRigParts(parts: ReadonlySet<string>, props: readonly CharacterPropSpec[]) {
+    this.availableParts = new Set([...parts].filter(id => /^(eye_[LR]|mouth)_alt_/.test(id)));
+    this.props = props;
+  }
+
+  private markOverrides(msg: StageConfig, now: number) {
+    const hold = (key: Channel) => { this.manualChannelUntil[key] = now + 3000; };
+    if (typeof msg.autoGestureSwap === 'boolean') this.autoGestureSwap = msg.autoGestureSwap;
+    if (typeof msg.expression === 'string') {
+      this.manual = createEmptyFacialChannels();
+      hold('leftEye');
+      hold('rightEye');
+      hold('mouth');
+    }
+    const inputs = msg.facialChannels;
+    for (const key of ['leftEye', 'rightEye'] as const) {
+      const parsed = parseEyeChannelInput(msg[key] === undefined ? inputs?.[key] : msg[key]);
+      if (parsed) {
+        this.manual[key] = parsed;
+        hold(key);
+      }
+    }
+    const mouth = parseMouthChannelInput(msg.mouth === undefined ? inputs?.mouth : msg.mouth);
+    if (mouth) {
+      this.manual.mouth = mouth;
+      hold('mouth');
+    }
+    for (const [id, value] of Object.entries(msg.props ?? {})) {
+      if (typeof value !== 'boolean') continue;
+      const prop = this.props.find(p => p.id === id);
+      const channel = armChannel(id);
+      if (channel) hold(channel);
+      if (prop?.attach === 'hand_L' || prop?.autoArmL) hold('leftArm');
+      if (prop?.attach === 'hand_R' || prop?.autoArmR) hold('rightArm');
+    }
+    if (msg.motionPreset === 'greet_wave') hold('leftArm');
+    if (msg.motionPreset === 'hat_tip_bow' || msg.motionPreset === 'congrats_bow') hold('hat');
+    if (msg.motionPreset === 'feast_chew') hold('mouth');
+    if (msg.motionPreset === 'photo') { hold('leftEye'); hold('rightEye'); }
+    if (Array.isArray(msg.keyframes)) for (const frame of msg.keyframes.slice(0, 128)) {
+      for (const id of Object.keys(frame?.params ?? {})) {
+        if (id === 'ParamArmL') hold('leftArm');
+        if (id === 'ParamArmR') hold('rightArm');
+        if (/^ParamHat/.test(id)) hold('hat');
+        if (/^Param(Mouth|CheekPuff)/.test(id)) hold('mouth');
+        if (/^Param(EyeL|BrowL|EyeStarry)/.test(id)) hold('leftEye');
+        if (/^Param(EyeR|BrowR|EyeStarry)/.test(id)) hold('rightEye');
+      }
+    }
+    if (msg.props || msg.mode || msg.startCamera || msg.autoGestureSwap !== undefined) this.lastPatch = undefined;
+  }
+
+  private cameraAccents(now: number, reading: boolean, snapshot?: StageCameraGestureSnapshot | null) {
+    const until = this.manualChannelUntil;
+    let expired = this.wasReading && !reading;
+    this.wasReading = reading;
+    for (const key of Object.keys(until) as Channel[]) {
+      if (until[key] && now >= until[key]) {
+        expired = true;
+        until[key] = 0;
+      }
+    }
+    if (expired) this.reconcile?.();
+    const patch = snapshot?.partPatch;
+    const release = snapshot?.gesture === 'idle' || patch?.arm_L_idle === true;
+    if (patch && release) this.pendingRelease = patch;
+    if (reading) return;
+    const active = this.autoGestureSwap && !release ? patch : null;
+    if (active || this.pendingRelease) this.applyGestureParts(active);
+    return this.autoGestureSwap ? snapshot : undefined;
+  }
+
+  private applyGestureParts(active?: Record<string, boolean> | null) {
+    const until = this.manualChannelUntil;
+    const blocked = (channel?: Channel) => until.pairedArms ||
+      (channel === 'leftArm' || channel === 'rightArm' ? until[channel] : until.leftArm || until.rightArm);
+    const allowed: Record<string, boolean> = {};
+    const claimed = new Set<string>();
+    for (const [key, value] of Object.entries(active ?? {})) {
+      const channel = armChannel(key);
+      if (blocked(channel)) continue;
+      allowed[key] = value;
+      claimed.add(channel ?? key);
+      if (channel && value) claimed.add('pairedArms');
+      if (channel === 'pairedArms' && value) {
+        claimed.add('leftArm');
+        claimed.add('rightArm');
+      }
+    }
+    for (const key of claimed) this.directorParts.delete(key);
+
+    // Idle is a one-shot event. Retain just the blocked entries and let
+    // newer costume choices or a fresh gesture supersede them per arm.
+    const deferred: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(this.pendingRelease ?? {})) {
+      const channel = armChannel(key);
+      if (claimed.has(channel ?? key) || this.directorParts.has(channel ?? key) ||
+          (channel && this.directorParts.has('pairedArms'))) continue;
+      if (blocked(channel)) deferred[key] = value;
+      else allowed[key] = value;
+    }
+    this.pendingRelease = Object.keys(deferred).length ? deferred : undefined;
+    if (Object.keys(allowed).length && !arePartPatchesEqual(this.lastPatch, allowed)) {
+      this.showParts(allowed);
+      this.lastPatch = allowed;
+    }
   }
 
   setNecklessFollow(enabled: boolean) {
@@ -226,7 +357,20 @@ export class StagePerformance {
       this.expression = aliases[a.expression] ?? a.expression;
       this.expressionAt = now;
     }
-    if (a.props && typeof a.props === 'object') this.showParts(a.props);
+    if (a.props && typeof a.props === 'object') {
+      for (const [id, value] of Object.entries(a.props)) {
+        if (value !== true) continue;
+        const channel = armChannel(id);
+        const prop = this.props.find(p => p.id === id);
+        if (channel || id === 'prop_floating_hearts_notes') this.directorParts.add(channel ?? id);
+        if ((channel && channel !== 'pairedArms') || prop?.autoArmL || prop?.autoArmR)
+          this.directorParts.delete('pairedArms');
+        if (prop?.autoArmL) this.directorParts.add('leftArm');
+        if (prop?.autoArmR) this.directorParts.add('rightArm');
+      }
+      this.lastPatch = undefined;
+      this.showParts(a.props);
+    }
   }
 
   configure(message: StageConfig, now: number) {
@@ -243,6 +387,7 @@ export class StagePerformance {
       if (question.prop && message.props && Object.hasOwn(message.props, question.prop)) question.prop = undefined;
     }
     this.applyActing(message, now);
+    this.markOverrides(message, now);
     // A static pose removes its predecessor's motion targets. The existing
     // per-channel easing still settles the body. Keep the speech clock, lips,
     // and camera ownership intact, including during a costume change.
@@ -325,6 +470,11 @@ export class StagePerformance {
       this.gesture = null;
       if (!preserveParts) {
         this.expression = '';
+        this.manual = createEmptyFacialChannels();
+        for (const key of Object.keys(this.manualChannelUntil) as Channel[]) this.manualChannelUntil[key] = 0;
+        this.lastPatch = undefined;
+        this.pendingRelease = undefined;
+        this.directorParts.clear();
         this.showParts(null);
       }
     }
@@ -337,13 +487,16 @@ export class StagePerformance {
     if (cue && !cue.silent && now - cue.lastFrame > 1500) this.finish('error', 'audio-frame-timeout');
   }
 
-  sample(now: number, elapsed: number, held?: Pose) {
+  sample(now: number, elapsed: number, held?: Pose, snapshot?: StageCameraGestureSnapshot | null) {
     this.tick(now);
     const cue = this.cue;
     const dt = clamp(elapsed, 0.001, 0.05);
     const camera = usesCamera(this.mode);
     const animateBody = !camera || this.mode === 'face';
-    const reading = cue?.reading;
+    const reading = Boolean(cue?.reading);
+    const externalAudioOwnsMouth = Boolean(cue && !cue.silent);
+    const accents = camera ? this.cameraAccents(now, reading, snapshot) : undefined;
+    const until = this.manualChannelUntil;
     const lively = this.style;
     const g = this.gaze;
     const t = now / 1000;
@@ -351,15 +504,16 @@ export class StagePerformance {
     const level = cue && !cue.silent && now - cue.lastFrame < 200 ? clamp(cue.level, 0, 1) : 0;
     const out = this.settled;
     const expressionAge = now - this.expressionAt;
-    // A wink is a short action. Leave its smile in place, not a permanently
-    // closed eye. An operator's eyes and a name always take precedence.
+    // A director's wink briefly closes the live eye, except during a name.
     const naming = reading || (!cue && this.gesture?.id === 'name_nod');
-    const wink = this.expression === 'amused' && !camera && !naming;
+    const wink = this.expression === 'amused' && (!camera || until.leftEye > now) && !naming;
     const closed = wink ? sigmoid(clamp((expressionAge - 65) / 100, 0, 1)) *
       sigmoid(clamp((555 - expressionAge) / 180, 0, 1)) : 0;
     const face = EXPRESSION_PRESETS.find((e) => e.id === (naming ? 'focused' : this.expression));
     const emotion = naming ? announcing : feelings[this.emotion];
-    const blinkLock = (camera && held?.ParamEyeLOpen !== undefined) || closed > 0.05;
+    let blinkLock = (camera && (held?.ParamEyeLOpen !== undefined || held?.ParamEyeROpen !== undefined)) || closed > 0.05;
+    delete out.ParamEyeLStarry;
+    delete out.ParamEyeRStarry;
     const ease = (id: ParamId, v: number, speed: number) => {
       this.pose[id] += (v - this.pose[id]) * (1 - Math.exp(-speed * dt));
     };
@@ -421,18 +575,100 @@ export class StagePerformance {
     if (concern) {
       for (const id of askingKeys) out[id] += (asking[id] - out[id]) * concern;
     }
-    if (camera) Object.assign(out, held);
+    if (camera) {
+      if (naming && held) {
+        for (const id of Object.keys(held) as ParamId[]) {
+          if (!/^Param(Eye|Brow)/.test(id)) out[id] = held[id]!;
+        }
+      } else Object.assign(out, held);
+      if (closed && held?.ParamEyeLOpen !== undefined) out.ParamEyeLOpen *= 1 - closed;
+      if (snapshot && !until.hat) Object.assign(out, snapshot.paramOverrides);
+      if (until.hat) {
+        out.ParamHatLift = out.ParamHatTilt = out.ParamHatOffsetX = 0;
+        // Preserve camera ownership of the head and body. Only sample the
+        // director's hat targets while the matching grace window is active.
+        if (this.gesture && !reading) {
+          const hat = createDefaultParams();
+          animate(hat, this.gesture, now - this.gesture.start, lively.amplitude, false);
+          out.ParamHatLift = hat.ParamHatLift;
+          out.ParamHatTilt = hat.ParamHatTilt;
+          out.ParamHatOffsetX = hat.ParamHatOffsetX;
+        }
+      }
+    }
     if (camera && held && !naming) {
       for (const id of ['ParamCheek', 'ParamBrowLY', 'ParamBrowRY', 'ParamEyeLSmile', 'ParamEyeRSmile'] as const) {
         const accent = emotion[id] ?? face?.params[id];
         if (held[id] !== undefined && accent !== undefined) out[id] += (accent - out[id]) * 0.18;
       }
     }
+    const protectedFace = camera && (until.leftEye || until.rightEye || until.mouth);
+    const settledMood = !protectedFace && ((this.emotion === 'touched' && face?.id === 'cry' && expressionAge >= 2000) ||
+      (this.emotion === 'surprised' && face?.id === 'shocked' && expressionAge >= 1550));
+    const base = expandPresetToFacialChannels(settledMood ? undefined : face);
+    const gesture = EXPRESSION_PRESETS.find(p => p.id === accents?.expressionId);
+    const gestureFace = expandPresetToFacialChannels(gesture);
+    const channels = createEmptyFacialChannels();
+    const overrides = accents?.faceParamOverrides;
+    if (!naming) {
+      for (const key of ['leftEye', 'rightEye'] as const) {
+        const side = key === 'leftEye' ? 'L' : 'R';
+        const open = `ParamEye${side}Open` as const;
+        const smile = `ParamEye${side}Smile` as const;
+        const starry = `ParamEye${side}Starry` as const;
+        // Ordinary eyes retain the preset's subtle glow and live openness.
+        // The legacy amused wink uses its own short envelope above.
+        const selected = base[key] === 'normal' || face?.id === 'amused' ? inheritChannel() : selectChannel(base[key]);
+        const lower = mergeChannelLayer(selected, this.manual[key]);
+        const accent = accents?.facialChannels?.[key] ?? (gestureFace[key] === 'normal' ? undefined : gestureFace[key]);
+        const cameraEye = overrides?.[open] === 0 ? 'closed' : accent;
+        channels[key] = until[key] || !cameraEye ? lower : selectChannel(cameraEye);
+        if (!until[key] && overrides) {
+          if (overrides[smile] !== undefined) out[smile] = overrides[smile];
+          if (overrides[starry] !== undefined) out[starry] = overrides[starry];
+          else if (overrides.ParamEyeStarry !== undefined && (until.leftEye || until.rightEye))
+            out[starry] = overrides.ParamEyeStarry;
+        }
+      }
+      if (overrides?.ParamCheek !== undefined) out.ParamCheek = overrides.ParamCheek;
+      if (overrides?.ParamEyeStarry !== undefined && !until.leftEye && !until.rightEye)
+        out.ParamEyeStarry = overrides.ParamEyeStarry;
+    }
+    const webcam = camera && held && (held.ParamMouthOpenY !== undefined || held.ParamMouthForm !== undefined);
     const chew = !camera && !reading && ((cue?.silent && cue.motion.id === 'feast_chew') ||
-      (!cue && this.gesture?.id === 'feast_chew')) ? out.ParamMouthOpenY : 0;
-    Object.assign(out, stageMouth(cue?.mouth ?? [], ms, level));
-    if (chew) out.ParamMouthOpenY = chew;
-    if (level < 0.025) {
+      (!cue && this.gesture?.id === 'feast_chew'));
+    const cueMouth = !until.mouth && accents?.facialChannels?.mouth;
+    if (!externalAudioOwnsMouth && !naming) {
+      if (this.manual.mouth.mode !== 'inherit') channels.mouth = this.manual.mouth;
+      else if (cueMouth) channels.mouth = selectChannel(cueMouth);
+      else if (!chew && (!webcam || until.mouth) && face && !settledMood)
+        channels.mouth = selectChannel(base.mouth);
+    }
+    const composed = resolveFacialComposition({ ...channels, availableParts: this.availableParts,
+      suppressAltMouth: externalAudioOwnsMouth });
+    // Only an explicit closure can override a tracked eyelid.
+    for (const [key, value] of Object.entries(composed.paramOverrides)) {
+      if (camera && !naming && (key === 'ParamEyeLOpen' || key === 'ParamEyeROpen') &&
+          held?.[key] !== undefined && value !== 0) continue;
+      out[key as keyof ParamValues] = value;
+    }
+    for (const side of ['L', 'R'] as const) {
+      const open = `ParamEye${side}Open` as const;
+      const smile = `ParamEye${side}Smile` as const;
+      if (composed.paramOverrides[open] === 0) {
+        if (composed.paramOverrides.ParamEyeLOpen !== composed.paramOverrides.ParamEyeROpen) blinkLock = true;
+        if (overrides?.[open] === 0 && !until[side === 'L' ? 'leftEye' : 'rightEye'])
+          out[smile] = overrides[smile] ?? 0.85;
+      }
+      const starry = `ParamEye${side}Starry` as const;
+      if (out[starry] === undefined) delete this.pose[starry];
+      else this.pose[starry] = out[starry];
+    }
+    if (externalAudioOwnsMouth && cue) {
+      Object.assign(out, stageMouth(cue.mouth, ms, level));
+      out.ParamCheekPuff = 0;
+    }
+    if (level < 0.025 && (externalAudioOwnsMouth || (!webcam && !chew && channels.mouth.mode === 'inherit'))) {
       const smile = this.emotion === 'neutral' && face && face.id !== 'default'
         ? face.params.ParamMouthForm : restingSmile[this.emotion];
       out.ParamMouthForm = naming ? 0.16 : (smile ?? 0.25) + lively.warmth;
@@ -447,13 +683,9 @@ export class StagePerformance {
       ease(id, clamp(out[id], p.min, p.max), speed);
     }
     if (level === 0 && this.pose.ParamMouthOpenY < 0.01) this.pose.ParamMouthOpenY = 0;
-    // During a name the post-audio nod is owned by the parent. Keep the eyes
-    // unobstructed, as in camera mode. Never replace an audio-driven mouth.
-    // Long-running moods settle on the brows and cheeks after the initial
-    // accent. Explicit costume/expression selections stay put.
-    const settledMood = (this.emotion === 'touched' && face?.id === 'cry' && expressionAge >= 2000) ||
-      (this.emotion === 'surprised' && face?.id === 'shocked' && expressionAge >= 1550);
-    const expressionParts = reading || camera || settledMood ? undefined : face?.partOverrides;
+    const next = !naming && Object.values(composed.partPatch).some(Boolean) ? composed.partPatch : undefined;
+    if (!arePartPatchesEqual(this.expressionParts, next)) this.expressionParts = next;
+    const expressionParts = this.expressionParts;
     return { params: this.pose, allowAutoBlink: !blinkLock, expressionParts };
   }
 }
