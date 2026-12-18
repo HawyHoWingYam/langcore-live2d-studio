@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { resolveFacialComposition } from '../src/engine/expressionCompositor.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
@@ -835,4 +836,47 @@ test('only the active alt eye moves its blush and starry invalidates the reused 
   delete p.ParamEyeRStarry;
   assert.equal(render().ParamEyeRStarry, undefined);
   assert.equal(engine.lastEyeRStarry, 0);
+});
+
+test('parsed manifest drives per-eye opacity, unilateral blush, mouth recovery and paired hand props through WebGL', async t => {
+  const manifest = parseRigManifest(rig(), 'onigiri_mc');
+  const { stage, engine, part } = await geometry(t, manifest);
+  const render = channels => {
+    const { paramOverrides, partPatch } = resolveFacialComposition({ manifest, ...channels });
+    const frame = { ...createDefaultParams(), ParamEyeStarry: .45, ...paramOverrides };
+    stage.prepare(frame, .75, partPatch);
+    engine.render(frame, stageView);
+  };
+  for (const side of ['L', 'R']) for (const layer of ['closed', 'starry']) {
+    assert.equal(part('eye_' + side + '_' + layer).meta.opacity, 1);
+  }
+  render({ leftEye: 'starry', rightEye: 'normal' });
+  assert.equal(part('eye_L_starry').liveOpacity, 1);
+  assert.equal(part('eye_R_starry').liveOpacity, 0);
+  render({ leftEye: 'normal', rightEye: 'starry' });
+  assert.equal(part('eye_L_starry').liveOpacity, 0);
+  assert.equal(part('eye_R_starry').liveOpacity, 1);
+  const blush = side => meshBounds(part('blush_' + side)).minX;
+  const left = blush('L'), right = blush('R');
+  const face = { leftEye: 'closed', rightEye: 'heart', mouth: 'cry_wavy' };
+  render(face);
+  assert.ok(part('eye_L_closed').liveOpacity > .95);
+  assert.equal(part('eye_R_closed').liveOpacity, 0);
+  assert.ok(part('eye_R_alt_heart').meta.visible && part('eye_R_alt_heart').liveOpacity > .95);
+  assert.ok(Math.abs(blush('L') - left) < .1 && Math.abs(blush('R') - right) > 5);
+  assert.ok(part('mouth_alt_cry_wavy').meta.visible && part('mouth_alt_cry_wavy').liveOpacity > .9);
+  assert.equal(part('mouth_cavity').liveOpacity, 0);
+  render({ ...face, suppressAltMouth: true });
+  assert.ok(!part('mouth_alt_cry_wavy').meta.visible && part('mouth_cavity').liveOpacity > 0);
+  render(face);
+  assert.ok(part('mouth_alt_cry_wavy').meta.visible && part('mouth_cavity').liveOpacity === 0);
+  stage.show({ prop_glowstick_L: true, prop_glowstick_R: true });
+  stage.show({ arm_both_heart_glow: true });
+  render(face);
+  assert.ok(part('arm_both_heart_glow').meta.visible);
+  for (const side of ['L', 'R']) assert.ok(!part('prop_glowstick_' + side).meta.visible);
+  stage.show({ arm_R_wave: true });
+  render(face);
+  assert.ok(!part('arm_both_heart_glow').meta.visible && part('arm_R_wave').meta.visible);
+  for (const side of ['L', 'R']) assert.ok(part('prop_glowstick_' + side).meta.visible);
 });

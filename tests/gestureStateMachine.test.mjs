@@ -540,6 +540,28 @@ test('P2-4: FullBodyMocapTracker FPS watchdog degrades under <0.5fps stalls inst
   }
 });
 
+test('a held Victory reacquires the arm only on fresh evidence without restarting a concurrent wink', () => {
+  const machine = new GestureStateMachine();
+  const hands = [{ side: 'R', gestureName: 'Victory', gestureScore: .95,
+    landmarks: makeHandLandmarks({ 0: { x: .45, y: .23 } }) }];
+  const step = (at, handsFresh = true) => machine.step(at, .05, hands, null, { eyeBlinkR: .9 },
+    { handsFresh, autoGestureSwap: true, micLocked: false });
+  step(0);
+  assert.equal(step(279).faceCue, null);
+  assert.equal(step(280).faceCue, 'wink_R');
+  const both = step(300);
+  assert.equal(both.gesture, 'victory_R');
+  assert.deepEqual(both.partPatch, { arm_R_wave: true });
+  assert.equal(both.faceParamOverrides.ParamEyeLOpen, 0);
+  assert.equal(both.faceParamOverrides.ParamEyeROpen, 0);
+  machine.reconcileExternalOverride();
+  assert.equal(step(330, false).partPatch, null);
+  const again = step(360);
+  assert.equal(again.faceCue, 'wink_R');
+  assert.deepEqual(again.partPatch, both.partPatch);
+  assert.equal(step(400).partPatch, null);
+});
+
 test('P1-3 & P2-9: resolveExpressionParams resets hat params and MultiPendulumChain clamps strictly to [-1.2, 1.2]', () => {
   const shocked = EXPRESSION_PRESETS.find((e) => e.id === 'shocked');
   const neutral = EXPRESSION_PRESETS.find((e) => e.id === 'default');

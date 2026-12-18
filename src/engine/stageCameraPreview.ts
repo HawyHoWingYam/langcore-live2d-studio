@@ -10,6 +10,11 @@ function skeleton(ctx: OffscreenCanvasRenderingContext2D, w: number, h: number, 
   ctx.fillStyle = '#000000';
   ctx.fillRect(0, 0, w, h);
   if (!ctx.beginPath || !ctx.moveTo || !ctx.lineTo || !ctx.stroke) return;
+  const valid = (p: Point) => p && Number.isFinite(p[0]) && Number.isFinite(p[1]) &&
+    (p[2] === undefined || (Number.isFinite(p[2]) && p[2] >= 0.35));
+  if (!overlay || (!overlay.pose?.some(valid) &&
+    !overlay.hands?.some(hand => hand.points.some(valid)) &&
+    !Object.values(overlay.face ?? {}).some(points => points?.some(valid)))) return;
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -18,11 +23,9 @@ function skeleton(ctx: OffscreenCanvasRenderingContext2D, w: number, h: number, 
   ctx.moveTo(w / 2, 0);
   ctx.lineTo(w / 2, h);
   ctx.stroke();
-  if (!overlay) return;
 
   const x = (p: Point) => (w - dw) / 2 + (mirrored ? 1 - p[0] : p[0]) * dw;
   const y = (p: Point) => (h - dh) / 2 + p[1] * dh;
-  const valid = (p: Point) => p && Number.isFinite(p[0]) && Number.isFinite(p[1]) && (p[2] ?? 1) >= 0.35;
   const path = (points: readonly Point[], color: string, width: number) => {
     ctx.strokeStyle = color;
     ctx.lineWidth = width;

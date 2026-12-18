@@ -6,7 +6,6 @@ import {
   mergeTrackingConfig,
   resolveExpressionParams,
   type FaceTrackingConfig,
-  type ParamId,
   type ParamValues,
   type PhysicsConfig,
   type RenderOptions,
@@ -25,7 +24,6 @@ import {
   shouldSuppressPetContextMenu,
   type PetBridgeMessage,
   type PetCharacterOption,
-  type PetLiveFrame,
   type PetMainAction,
   type PetPartStateMap,
   type PetSyncState,
@@ -34,6 +32,9 @@ import { Live2DPhysicsEngine } from './engine/physics';
 import { Live2DWebGLRenderer } from './engine/webglRenderer';
 import { AudioLipSyncAnalyzer } from './engine/faceTracker';
 import { FullBodyMocapTracker } from './engine/fullBodyMocap';
+import { expandPresetToFacialChannels } from './engine/expressionCompositor';
+import { createPetExpressionState, createWebcamFaceOverlay, interpolateExpression, remoteExpressionParams,
+  withHandPropSuspension } from './components/studioPanelModel';
 import { resolvePartVisibilityWithRules } from './engine/gestureStateMachine';
 import { AgentDriverEngine } from './engine/agentDriver';
 import { shouldEnablePetBridges } from './engine/petEmbedGuard';
@@ -149,7 +150,6 @@ export function PetApp() {
   const rendererRef = useRef<Live2DWebGLRenderer | null>(null);
   const physicsRef = useRef<Live2DPhysicsEngine>(new Live2DPhysicsEngine());
   const trackerRef = useRef<FullBodyMocapTracker>(new FullBodyMocapTracker());
-  const manifestRef = useRef<import('./types/live2d').RigManifest | null>(null);
   const pendingPartPatchRef = useRef<Record<string, boolean>>({});
   const autoHiddenPartsRef = useRef<Set<string>>(new Set());
   const loadedPackIdRef = useRef<string | null>(null);
@@ -165,7 +165,11 @@ export function PetApp() {
   const trackingConfigRef = useRef<FaceTrackingConfig>(DEFAULT_TRACKING_CONFIG);
   const physicsConfigRef = useRef<PhysicsConfig>(DEFAULT_PHYSICS);
   const partStatesRef = useRef<PetPartStateMap>({});
-  const remoteFrameRef = useRef<PetLiveFrame | null>(null);
+  const availablePartsRef = useRef(new Set<string>());
+  const webcamOverlay = useRef(createWebcamFaceOverlay());
+  const suspendedHandPropsRef = useRef(new Set<string>());
+  const petExpressions = useRef(createPetExpressionState());
+  const syncedPartsCharacterRef = useRef<string | null>(null);
   const cursorTargetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const cursorSmoothRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const renderPausedRef = useRef<boolean>(false);
@@ -352,10 +356,20 @@ export function PetApp() {
     }
   }, []);
 
-  const handleSelectCharacterLocal = useCallback((nextId: string) => {
+  const selectCharacter = useCallback((nextId: string) => {
+    if (nextId === characterIdRef.current) return;
+    // Agent commands can deliver onCharacter and onExpression before React renders.
+    characterIdRef.current = nextId;
+    petExpressions.current.beginRigChange();
+    availablePartsRef.current.clear();
+    rigReadyCharacterRef.current = null;
     setCharacterId(nextId);
-    socketRef.current?.send({ type: 'pet:character-changed', characterId: nextId });
   }, []);
+
+  const handleSelectCharacterLocal = useCallback((nextId: string) => {
+    selectCharacter(nextId);
+    socketRef.current?.send({ type: 'pet:character-changed', characterId: nextId });
+  }, [selectCharacter]);
 
   // Initialize WebGL2 renderer once
   useEffect(() => {
@@ -396,14 +410,19 @@ export function PetApp() {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const rawJson: unknown = await res.json();
         const data = parseRigManifest(rawJson, pack.id);
-        if (cancelled) return;
-        manifestRef.current = data;
+        if (cancelled || characterId !== characterIdRef.current) return;
+        availablePartsRef.current = new Set(data.parts.map(p => p.id));
+        webcamOverlay.current = createWebcamFaceOverlay();
+        suspendedHandPropsRef.current.clear();
         // Initialize partStates cleanly from rig manifest (prevents cross-character stale leaks & drops!)
         const initialParts: PetPartStateMap = {};
         for (const p of data.parts) {
           initialParts[p.id] = { visible: p.visible, opacity: p.opacity };
         }
-        const carryPrev = loadedPackIdRef.current === pack.id ? partStatesRef.current : {};
+        // A full Studio snapshot can arrive before the initial rig fetch resolves.
+        const carryPrev = loadedPackIdRef.current === pack.id || syncedPartsCharacterRef.current === pack.id
+          ? partStatesRef.current : {};
+        syncedPartsCharacterRef.current = null;
         if (loadedPackIdRef.current !== pack.id) {
           autoHiddenPartsRef.current.clear();
         }
@@ -412,8 +431,8 @@ export function PetApp() {
         }
         loadedPackIdRef.current = pack.id;
         let resolvedParts = initialParts;
-        if (Object.keys(pendingPartPatchRef.current).length > 0) {
-          const queued = pendingPartPatchRef.current;
+        const queued = { ...pendingPartPatchRef.current, ...petExpressions.current.rigReady(data) };
+        if (Object.keys(queued).length > 0) {
           pendingPartPatchRef.current = {};
           resolvedParts = resolvePartVisibilityWithRules(initialParts, queued, data, pack.props, {
             autoHiddenParts: autoHiddenPartsRef.current,
@@ -453,7 +472,7 @@ export function PetApp() {
         setCharacters((prev) => (charactersEqual(prev, state.characters) ? prev : state.characters));
       }
       if (state.characterId) {
-        setCharacterId((prev) => (prev === state.characterId ? prev : state.characterId));
+        selectCharacter(state.characterId);
       }
       if (state.trackingMode) {
         trackingModeRef.current = state.trackingMode;
@@ -468,12 +487,16 @@ export function PetApp() {
       if (state.physicsConfig) {
         physicsConfigRef.current = state.physicsConfig;
       }
+      if (state.manualParams || state.partStates) petExpressions.current.clearPending();
       if (state.partStates) {
+        pendingPartPatchRef.current = {};
+        syncedPartsCharacterRef.current = state.characterId ?? characterIdRef.current;
         partStatesRef.current = state.partStates;
         rendererRef.current?.updatePartState(state.partStates);
       }
       if (state.manualParams) {
-        targetParamsRef.current = { ...createDefaultParams(), ...state.manualParams };
+        targetParamsRef.current = { ...createDefaultParams(), ParamEyeLStarry: undefined, ParamEyeRStarry: undefined,
+          ...remoteExpressionParams(state.manualParams) };
       }
       // Only honor explicit handoff booleans (initial boot/reconnect); runtime toggles use tracking:command
       if (typeof state.webcamEnabled === 'boolean') {
@@ -491,8 +514,33 @@ export function PetApp() {
         }
       }
     },
-    [startPetAudio, startPetWebcam, stopPetAudio, stopPetWebcam]
+    [selectCharacter, startPetAudio, startPetWebcam, stopPetAudio, stopPetWebcam]
   );
+
+  const applyPartPatch = useCallback((patch: Record<string, boolean>) => {
+    if (!Object.keys(patch).length) return;
+    const rig = petExpressions.current.manifest;
+    if (!rig) {
+      Object.assign(pendingPartPatchRef.current, patch);
+      return;
+    }
+    const pack = findCharacterPack(characterIdRef.current) ?? getCharacterPack(DEFAULT_CHARACTER_ID);
+    const base = partStatesRef.current;
+    const next = resolvePartVisibilityWithRules(base,
+      withHandPropSuspension(base, patch, rig, pack.props, suspendedHandPropsRef.current),
+      rig, pack.props, { autoHiddenParts: autoHiddenPartsRef.current });
+    partStatesRef.current = next;
+    rendererRef.current?.updatePartState(next);
+  }, []);
+
+  const applyPreset = useCallback((id: string) => {
+    const preset = EXPRESSION_PRESETS.find(e => e.id === id);
+    if (!preset) return;
+    const params = { ...resolveExpressionParams(preset), ParamEyeLStarry: undefined, ParamEyeRStarry: undefined };
+    targetParamsRef.current = { ...manualParamsRef.current, ...params };
+    applyPartPatch(petExpressions.current.select(expandPresetToFacialChannels(preset)));
+    return params;
+  }, [applyPartPatch]);
 
   // Connect to local Vite bridge WebSocket (role=pet)
   useEffect(() => {
@@ -503,35 +551,8 @@ export function PetApp() {
         if (msg.type === 'state:sync') {
           applySyncState(msg.state);
         } else if (msg.type === 'frame:params') {
-          if (msg.frame.partVisibility && Object.keys(msg.frame.partVisibility).length > 0) {
-            if (!manifestRef.current) {
-              Object.assign(pendingPartPatchRef.current, msg.frame.partVisibility);
-            } else {
-              const pack =
-                findCharacterPack(characterIdRef.current) ?? getCharacterPack(DEFAULT_CHARACTER_ID);
-              const next = resolvePartVisibilityWithRules(
-                partStatesRef.current,
-                msg.frame.partVisibility,
-                manifestRef.current,
-                pack.props,
-                { autoHiddenParts: autoHiddenPartsRef.current }
-              );
-              partStatesRef.current = next;
-              rendererRef.current?.updatePartState(next);
-            }
-          }
-          const hasFrameParams = Object.keys(msg.frame.params).length > 0;
-          if (hasFrameParams) {
-            remoteFrameRef.current = msg.frame;
-            if (msg.frame.source === 'manual' && !msg.frame.mouthOnly) {
-              for (const [k, v] of Object.entries(msg.frame.params)) {
-                if (typeof v === 'number') {
-                  manualParamsRef.current[k as ParamId] = v;
-                }
-              }
-              targetParamsRef.current = null;
-            }
-          }
+          if (msg.frame.partVisibility) applyPartPatch(msg.frame.partVisibility);
+          petExpressions.current.receive(msg.frame, manualParamsRef.current, targetParamsRef.current);
         } else if (msg.type === 'tracking:command') {
           if (msg.action === 'start-webcam') {
             void startPetWebcam();
@@ -551,7 +572,7 @@ export function PetApp() {
           }
         } else if (msg.type === 'studio:connection') {
           if (!msg.connected) {
-            remoteFrameRef.current = null;
+            petExpressions.current.disconnect();
           }
         }
       },
@@ -567,7 +588,7 @@ export function PetApp() {
       sock.dispose();
       socketRef.current = null;
     };
-  }, [applySyncState, showPetToast, startPetAudio, startPetWebcam, stopPetAudio, stopPetWebcam, t.toastCalibrated]);
+  }, [applyPartPatch, applySyncState, showPetToast, startPetAudio, startPetWebcam, stopPetAudio, stopPetWebcam, t.toastCalibrated]);
 
   // Local dev Agent Driver WebSocket bridge (role=pet)
   useEffect(() => {
@@ -593,52 +614,8 @@ export function PetApp() {
           canRecord: typeof MediaRecorder !== 'undefined',
         };
       },
-      onExpression: (expressionId) => {
-        const preset = EXPRESSION_PRESETS.find((e) => e.id === expressionId);
-        if (!preset) return;
-        const resolvedParams = resolveExpressionParams(preset);
-        targetParamsRef.current = { ...manualParamsRef.current, ...resolvedParams };
-        const curManifest = manifestRef.current;
-        if (curManifest) {
-          const altPatch: Record<string, boolean> = {};
-          for (const pt of curManifest.parts) {
-            if (pt.id.includes('_alt_')) altPatch[pt.id] = false;
-          }
-          if (preset.partOverrides) {
-            Object.assign(altPatch, preset.partOverrides);
-          }
-          if (Object.keys(altPatch).length > 0) {
-            const pack =
-              findCharacterPack(characterIdRef.current) ?? getCharacterPack(DEFAULT_CHARACTER_ID);
-            const next = resolvePartVisibilityWithRules(
-              partStatesRef.current,
-              altPatch,
-              curManifest,
-              pack.props,
-              { autoHiddenParts: autoHiddenPartsRef.current }
-            );
-            partStatesRef.current = next;
-            rendererRef.current?.updatePartState(next);
-          }
-        }
-      },
-      onProps: (propsPatch) => {
-        if (!manifestRef.current) {
-          Object.assign(pendingPartPatchRef.current, propsPatch);
-          return;
-        }
-        const pack =
-          findCharacterPack(characterIdRef.current) ?? getCharacterPack(DEFAULT_CHARACTER_ID);
-        const next = resolvePartVisibilityWithRules(
-          partStatesRef.current,
-          propsPatch,
-          manifestRef.current,
-          pack.props,
-          { autoHiddenParts: autoHiddenPartsRef.current }
-        );
-        partStatesRef.current = next;
-        rendererRef.current?.updatePartState(next);
-      },
+      onExpression: (id) => { applyPreset(id); },
+      onProps: applyPartPatch,
       onCharacter: (charId) => {
         const matched = findCharacterPack(charId);
         if (!matched) return;
@@ -654,7 +631,7 @@ export function PetApp() {
         agentDriverRef.current = null;
       }
     };
-  }, [handleSelectCharacterLocal]);
+  }, [applyPartPatch, applyPreset, handleSelectCharacterLocal]);
 
   useEffect(() => {
     agentDriverRef.current?.notifyCapabilitiesChanged();
@@ -864,20 +841,8 @@ export function PetApp() {
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
 
-      if (targetParamsRef.current) {
-        const alpha = 1 - Math.exp(-11 * dt);
-        let maxDiff = 0;
-        for (const [k, targetVal] of Object.entries(targetParamsRef.current)) {
-          const id = k as ParamId;
-          const cur = manualParamsRef.current[id];
-          const next = lerp(cur, targetVal, alpha);
-          manualParamsRef.current[id] = next;
-          maxDiff = Math.max(maxDiff, Math.abs(next - targetVal));
-        }
-        if (maxDiff < 0.004) {
-          manualParamsRef.current = { ...targetParamsRef.current };
-          targetParamsRef.current = null;
-        }
+      if (targetParamsRef.current && interpolateExpression(manualParamsRef.current, targetParamsRef.current, 1 - Math.exp(-11 * dt))) {
+        targetParamsRef.current = null;
       }
 
       const working: ParamValues = { ...manualParamsRef.current };
@@ -891,47 +856,31 @@ export function PetApp() {
           params: tracked,
           telemetry: tel,
           decision,
-        } = trackerRef.current.step(trackingConfigRef.current, { petEyeCompensation: true });
+        } = trackerRef.current.step(trackingConfigRef.current, {
+          petEyeCompensation: true, availableParts: availablePartsRef.current,
+        });
         if (tracked && (tel.faceDetected || tel.handDetected || tel.poseDetected)) {
           if (tel.faceDetected) allowAutoBlink = false;
           faceApplied = tel.faceDetected;
           Object.assign(working, tracked);
         }
-        if (decision && manifestRef.current) {
-          const patch: Record<string, boolean> = decision.partPatch ? { ...decision.partPatch } : {};
-          if (decision.expressionId) {
-            const exprPreset = EXPRESSION_PRESETS.find((e) => e.id === decision.expressionId);
-            if (exprPreset) {
-              if (typeof exprPreset.params.ParamEyeStarry === 'number') {
-                working.ParamEyeStarry = exprPreset.params.ParamEyeStarry;
-              }
-              for (const pt of manifestRef.current.parts) {
-                if (pt.id.includes('_alt_')) patch[pt.id] = false;
-              }
-              if (exprPreset.partOverrides) {
-                Object.assign(patch, exprPreset.partOverrides);
-              }
-            }
-          }
-          if (Object.keys(patch).length > 0) {
-            const pack =
-              findCharacterPack(characterIdRef.current) ?? getCharacterPack(DEFAULT_CHARACTER_ID);
-            const next = resolvePartVisibilityWithRules(
-              partStatesRef.current,
-              patch,
-              manifestRef.current,
-              pack.props,
-              { autoHiddenParts: autoHiddenPartsRef.current }
-            );
-            partStatesRef.current = next;
-            rendererRef.current?.updatePartState(next);
-          }
+        if (decision?.partPatch) applyPartPatch(decision.partPatch);
+        const preset = decision?.expressionId ? applyPreset(decision.expressionId) : undefined;
+        if (preset) {
+          working.ParamEyeStarry = preset.ParamEyeStarry ?? 0;
+          working.ParamEyeLStarry = working.ParamEyeRStarry = undefined;
         }
+        const cue = webcamOverlay.current(partStatesRef.current, decision, availablePartsRef.current);
+        if (cue.parts) rendererRef.current?.updatePartState(cue.parts);
+        Object.assign(working, cue.params);
         telemetryAccum += dt;
         if (telemetryAccum >= 0.066) {
           telemetryAccum = 0;
           socketRef.current?.send({ type: 'pet:telemetry', telemetry: tel });
         }
+      } else {
+        const release = webcamOverlay.current(partStatesRef.current, undefined, availablePartsRef.current);
+        if (release.parts) rendererRef.current?.updatePartState(release.parts);
       }
 
       // 2. Global cursor follow or demo curve when webcam isn't actively driving head
@@ -997,28 +946,7 @@ export function PetApp() {
       }
 
       // 4. Remote live frame from WebUI (TTS mouth highest priority; TTL 250ms)
-      const remote = remoteFrameRef.current;
-      if (remote && Date.now() - remote.ts <= 250) {
-        if (remote.mouthOnly) {
-          if (typeof remote.params.ParamMouthOpenY === 'number') {
-            working.ParamMouthOpenY = remote.params.ParamMouthOpenY;
-          }
-          if (typeof remote.params.ParamMouthForm === 'number') {
-            working.ParamMouthForm = remote.params.ParamMouthForm;
-          }
-          if (typeof remote.params.ParamMouthFunnel === 'number') {
-            working.ParamMouthFunnel = remote.params.ParamMouthFunnel;
-          }
-          if (typeof remote.params.ParamMouthPucker === 'number') {
-            working.ParamMouthPucker = remote.params.ParamMouthPucker;
-          }
-        } else {
-          if (remote.source === 'mocap') {
-            allowAutoBlink = false;
-          }
-          Object.assign(working, remote.params);
-        }
-      }
+      if (petExpressions.current.applyLive(working, Date.now())) allowAutoBlink = false;
 
       // 5. Autonomous AI Agent driver (keyframes, lip-sync, semantic idle motion, blend-out)
       if (agentDriverRef.current?.sample(working, dt)) {
@@ -1055,7 +983,7 @@ export function PetApp() {
       syncRenderLoopRef.current = () => {};
       if (rafId !== 0) cancelAnimationFrame(rafId);
     };
-  }, []);
+  }, [applyPartPatch, applyPreset]);
 
   // Pointer drag, Ctrl+Left-Click passthrough toggle, right-click menu & wheel zoom
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {

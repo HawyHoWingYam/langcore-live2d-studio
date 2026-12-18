@@ -343,3 +343,106 @@ test('skeleton fails closed and a same-token switch discards pending video bytes
   preview.stop();
   assert.equal(preview.getPreviewMode(), 'skeleton');
 });
+
+test('missing path support leaves a pure black fallback even with landmarks', async () => {
+  const { preview, calls, frames } = sampler();
+  preview.configure(true, 'desk');
+  await preview.capture(video, tracking, false, { face: { keyPoints: [[.5,.5]] } });
+  assert.deepEqual(calls.filter(([op]) => op === 'draw' || op === 'fill'), [
+    ['fill', '#000000', 0, 0, 320, 180],
+  ]);
+  assert.equal(frames.length, 1);
+  preview.stop();
+});
+
+test('missing, empty and invalid landmarks paint only pure black on a path-capable canvas', async () => {
+  for (const overlay of [undefined, null, {}, { pose: [], hands: [], face: {} },
+    { pose: [[.2,.5,.34], [.5,.5,Infinity]], hands: [{ points: [[NaN,.2]] }],
+      face: { leftEye: [[.5,Infinity]], keyPoints: [] } }]) {
+    const { preview, canvas, calls, frames } = sampler();
+    for (const op of ['beginPath', 'moveTo', 'lineTo', 'stroke', 'arc', 'fill']) {
+      canvas.getContext()[op] = () => calls.push([op]);
+    }
+    preview.configure(true, 'desk');
+    await preview.capture(video, tracking, false, overlay);
+    assert.deepEqual(calls.filter(([op]) => !['canvas', 'transform', 'encode'].includes(op)), [
+      ['fill', '#000000', 0, 0, 320, 180],
+    ]);
+    assert.equal(frames.length, 1);
+    preview.stop();
+  }
+});
+
+test('a single valid pose, hand or face landmark enables the skeleton crosshair', async () => {
+  const pose = [];
+  pose[11] = [.4,.6,.35];
+  for (const overlay of [{ pose }, { hands: [{ points: [[.4,.6]] }] }, { face: { keyPoints: [[.4,.6]] } }]) {
+    const { preview, canvas, calls } = sampler();
+    const strokes = [], dots = [];
+    Object.assign(canvas.getContext(), {
+      beginPath() {}, moveTo() {}, lineTo() {}, stroke() { strokes.push(this.strokeStyle); },
+      arc(x, y) { dots.push([x, y]); }, fill() {},
+    });
+    preview.configure(true, 'desk');
+    await preview.capture(video, tracking, false, overlay);
+    assert.equal(strokes[0], 'rgba(255, 255, 255, 0.12)');
+    assert.deepEqual(dots[0], [136, 108]);
+    assert.equal(calls.some(([op]) => op === 'draw'), false);
+    preview.stop();
+  }
+});
+
+test('skeleton never draws video and paints real paths, keypoints and a crosshair over black', async () => {
+  const { preview, canvas, calls, advance, stops, frames } = sampler();
+  const strokes = [], dots = [];
+  let points = [];
+  Object.assign(canvas.getContext(), {
+    beginPath() { points = []; },
+    moveTo(x, y) { points.push([x, y]); },
+    lineTo(x, y) { points.push([x, y]); },
+    stroke() { if (points.length) strokes.push([this.strokeStyle, points]); },
+    arc(x, y, r) { dots.push([this.fillStyle, x, y, r]); }, fill() {},
+  });
+  assert.equal(preview.getPreviewMode(), 'skeleton');
+  preview.configure(true, 'desk', 'VIDEO');
+  assert.equal(preview.getPreviewMode(), 'skeleton');
+  const line = Array.from({ length: 33 }, (_, i) => [.2 + i / 100, .5]);
+  await preview.capture(video, tracking, true, { pose: line, hands: [{ side: 'R', points: line.slice(0, 21) }],
+    face: { oval: line, leftEye: line.slice(0,4), rightEye: line.slice(4,8), keyPoints: [[.25,.5]] } });
+  assert.deepEqual(calls.find(c => c[0] === 'fill'), ['fill', '#000000', 0, 0, 320, 180]);
+  assert.deepEqual(strokes[0], ['rgba(255, 255, 255, 0.12)', [[0,90], [320,90], [160,0], [160,180]]]);
+  for (const color of ['#F59E0B', '#FF6B8B', '#38BDF8', '#6EF24C']) {
+    assert.ok(strokes.some(([c, pts]) => c === color && pts.length > 1), color);
+  }
+  assert.ok(dots.some(([c, x, y, r]) => c === '#6EF24C' && x === 220 && y === 90 && r === 1.8));
+  assert.ok(dots.some(([c]) => c === '#FF6B8B'));
+  assert.equal(calls.filter(c => c[0] === 'draw').length, 0);
+  assert.equal(frames.length, 1);
+  preview.configure(true, 'desk', 'video');
+  advance(2500);
+  assert.deepEqual(stops, ['expired']);
+  assert.equal(preview.getPreviewMode(), 'skeleton');
+  assert.equal(preview.isActive(), false);
+});
+
+test('same token video to skeleton invalidates pending JPEG bytes and permits an immediate safe frame', async () => {
+  const { preview, canvas, frames, calls } = sampler();
+  const pending = Promise.withResolvers();
+  preview.configure(true, 'desk', 'video');
+  canvas.convertToBlob = async () => ({ arrayBuffer: () => pending.promise });
+  const old = preview.capture(video, tracking);
+  await Promise.resolve();
+  const epoch = preview.epoch;
+  preview.configure(true, 'desk', 'skeleton');
+  assert.ok(preview.epoch > epoch);
+  canvas.convertToBlob = async () => blob;
+  await preview.capture(video, tracking);
+  pending.resolve(new ArrayBuffer(8));
+  await old;
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].bytes, bytes);
+  assert.equal(calls.filter(c => c[0] === 'draw').length, 1);
+  assert.deepEqual(calls.at(-1), ['fill', '#000000', 0, 0, 320, 180]);
+  preview.stop();
+  assert.equal(preview.getPreviewMode(), 'skeleton');
+});

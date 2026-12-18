@@ -699,3 +699,79 @@ test('external speech owns quiet rests, then releases to an explicit mouth or li
   assert.equal(wink.allowAutoBlink, false);
   assert.ok(frames(9100).allowAutoBlink);
 });
+
+test('Protocol 2 config accepts old presets, nested channels and top-level overrides without opening a camera', async t => {
+  const { actor } = fixture();
+  const camera = new StageCamera({}, () => {});
+  t.after(() => camera.dispose());
+  camera.tracker.start = () => assert.fail('config must not start capture');
+  async function config(seq, fields) {
+    const message = { type: 'AVATAR_STAGE_CONFIG', protocol: 2, seq, mode: 'upper', ...fields };
+    assert.ok(actor.configure(message, seq));
+    await camera.configure(actor.mode, message);
+  }
+  await config(1, { expression: 'heart_eyes' });
+  const legacy = actor.sample(1, .05).expressionParts;
+  assert.ok(legacy.eye_L_alt_heart && legacy.eye_R_alt_heart);
+  await config(2, { facialChannels: { leftEye: 'money', rightEye: 'cry', mouth: 'cry_wavy' },
+    autoGestureSwap: false, micLocked: true });
+  const nested = actor.sample(4000, .05, {}, { facialChannels: { leftEye: 'heart' } }).expressionParts;
+  assert.ok(nested.eye_L_alt_money && nested.eye_R_alt_cry && nested.mouth_alt_cry_wavy);
+  assert.equal(camera.trackingSnapshot().micLocked, true);
+  assert.equal(camera.trackingSnapshot().autoGestureSwap, false);
+  await config(4001, { leftEye: 'heart', rightEye: 'surprised', mouth: 'feast_drool',
+    facialChannels: { leftEye: 'money', mouth: 'cry_wavy' }, autoGestureSwap: true, micLocked: false });
+  const explicit = actor.sample(4002, .05).expressionParts;
+  assert.ok(explicit.eye_L_alt_heart && explicit.eye_R_alt_surprised && explicit.mouth_alt_feast_drool);
+  assert.equal(camera.trackingSnapshot().micLocked, false);
+  assert.equal(camera.trackingSnapshot().autoGestureSwap, true);
+  await config(4003, { expression: 'cry' });
+  const reset = actor.sample(4004, .05).expressionParts;
+  assert.ok(reset.eye_L_alt_cry && reset.eye_R_alt_cry && reset.mouth_alt_cry_wavy);
+});
+
+test('staggered eye and inherited mouth grace periods reacquire the camera independently at 3000 ms', () => {
+  let reconciles = 0;
+  const actor = new StagePerformance(() => {}, () => {}, () => reconciles++);
+  actor.configure({ seq: 1, mode: 'upper', leftEye: 'money' }, 100);
+  actor.configure({ seq: 2, rightEye: 'heart' }, 200);
+  actor.configure({ seq: 3, mouth: 'inherit' }, 300);
+  const cue = { facialChannels: { leftEye: 'cry', rightEye: 'cry', mouth: 'cry_wavy' } };
+  const frame = at => actor.sample(at, .05, {}, cue).expressionParts;
+  assert.ok(frame(3099).eye_L_alt_money);
+  assert.ok(frame(3100).eye_L_alt_cry && frame(3199).eye_R_alt_heart);
+  assert.ok(frame(3200).eye_R_alt_cry && !frame(3299).mouth_alt_cry_wavy);
+  assert.ok(frame(3300).mouth_alt_cry_wavy);
+  assert.equal(reconciles, 3);
+});
+
+for (const [kind, audio] of [
+  ['ordinary speech', { text: 'Welcome' }],
+  ['custom prerecorded clip', { durationMs: 3200, text: '' }],
+  ['live', { live: true, durationMs: 0 }],
+  ['name reading', { nameReading: true, text: 'Alice' }],
+  ['rejoin', { rejoin: true, timeMs: 450, expression: 'cry' }],
+]) {
+  test(kind + ' owns speech and quiet rests until interruption then restores the latest mouth', () => {
+    const { actor } = fixture();
+    actor.configure({ seq: 1, mode: 'upper', mouth: 'cry_wavy', leftEye: 'money' }, 0);
+    const sample = at => actor.sample(at, .05, { ParamMouthOpenY: .98 }, { facialChannels: { mouth: 'cry_wavy' } });
+    assert.ok(sample(0).expressionParts.mouth_alt_cry_wavy);
+    const cue = { ...start, durationMs: 2500, ...audio };
+    actor.audio(cue, 10);
+    const speaking = sample(60);
+    assert.ok(speaking.params.ParamMouthOpenY > .05);
+    assert.ok(!speaking.expressionParts?.mouth_alt_cry_wavy);
+    actor.configure({ seq: 2, mouth: 'feast_drool' }, 70);
+    actor.audio({ ...cue, status: 'playing', level: 0, timeMs: 600 }, 100);
+    for (let at = 100; at <= 550; at += 50) {
+      const f = sample(at);
+      assert.ok(!f.expressionParts?.mouth_alt_feast_drool && !f.expressionParts?.mouth_alt_cry_wavy);
+      if (at === 550) assert.equal(f.params.ParamMouthOpenY, 0);
+    }
+    actor.audio({ ...cue, status: 'interrupted' }, 560);
+    actor.audio({ ...cue, status: 'playing', timeMs: 800 }, 570);
+    const after = sample(600);
+    assert.ok(after.expressionParts.mouth_alt_feast_drool && after.expressionParts.eye_L_alt_money);
+  });
+}

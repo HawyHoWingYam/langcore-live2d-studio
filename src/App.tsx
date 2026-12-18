@@ -103,8 +103,12 @@ import { CUBISM_EXPORT_COPY } from './export/cubismPrompt';
 import { ShortcutHelpModal } from './components/ShortcutHelpModal';
 import { REGION_FEEDBACK_COPY, RegionFeedback } from './components/RegionFeedback';
 import { StudioTour, TOUR_DONE_KEY } from './components/StudioTour';
-import { filterParamDefinitionsForCapabilities } from './components/studioPanelModel';
-import { useStudioExtras } from './components/studioI18nExtras';
+import { expandPresetToFacialChannels, resolveFacialComposition, type FacialValues,
+  type EyeChannelValue, type MouthChannelValue } from './engine/expressionCompositor';
+import { createWebcamFaceOverlay, filterParamDefinitionsForCapabilities, GROOVE_DANCE_MOTION,
+  interpolateExpression, nextPropVisibility, resolveFacialChannelChange, selectedPartStates,
+  withHandPropSuspension } from './components/studioPanelModel';
+import { EXPRESSION_CONTROLS, useStudioExtras } from './components/studioI18nExtras';
 import { useI18n } from './i18n/translations';
 import { QQLogoIcon, QQ_GROUP_URL, useOnlineCount } from './components/BrandLinkWithGuide';
 import { useSafariBleed } from './hooks/useSafariBleed';
@@ -228,6 +232,8 @@ const petSpeechMouth: MouthShape = { open: 0, form: 0.25, funnel: 0, pucker: 0 }
 interface HistorySnapshot {
   label: string;
   params: ParamValues;
+  facialChannels: FacialValues;
+  suspendedHandProps: string[];
   activeExpressionId: string;
   activeVowelId: VowelPreset['id'] | null;
   partStates: Record<string, { visible: boolean; opacity: number }>;
@@ -529,6 +535,11 @@ export function App() {
   });
   const [iphonePortInput, setIphonePortInput] = useState<string>('21412');
   const [iphoneConnecting, setIphoneConnecting] = useState<boolean>(false);
+  const [facialChannels, setFacialChannels] = useState(() => expandPresetToFacialChannels());
+  const facialChannelsRef = useRef(facialChannels);
+  facialChannelsRef.current = facialChannels;
+  const suspendedHandPropsRef = useRef<Set<string>>(new Set());
+  const webcamOverlay = useLazyRef(createWebcamFaceOverlay);
   const [activeExpressionId, setActiveExpressionId] = useState<string>('default');
   const [activeVowelId, setActiveVowelId] = useState<VowelPreset['id'] | null>('REST');
   const [renderOptions, setRenderOptions] = useState<RenderOptions>(() => ({
@@ -633,6 +644,25 @@ export function App() {
     loop: boolean;
     elapsed: number;
   } | null>(null);
+  const grooveActive = activeMotionKey === GROOVE_DANCE_MOTION.key;
+  const grooveReleaseRef = useRef<{ params: Partial<Record<ParamId, number>>; weight: number } | null>(null);
+  const stopGroove = useCallback((ease: boolean) => {
+    const motion = activePluginMotionRef.current;
+    grooveReleaseRef.current = null;
+    if (motion?.key !== GROOVE_DANCE_MOTION.key) return;
+    if (ease) grooveReleaseRef.current = {
+      params: evaluateAgentKeyframes(motion.keyframes, motion.elapsed % motion.durationSec), weight: 1,
+    };
+    activePluginMotionRef.current = null;
+    setActiveMotionKey(null);
+  }, []);
+  const handleToggleGrooveDance = useCallback(() => {
+    if (activePluginMotionRef.current?.key === GROOVE_DANCE_MOTION.key) return stopGroove(true);
+    grooveReleaseRef.current = null;
+    activePluginMotionRef.current = { ...GROOVE_DANCE_MOTION, elapsed: 0 };
+    setActiveMotionKey(GROOVE_DANCE_MOTION.key);
+  }, [stopGroove]);
+
   const sandboxParamOverridesRef = useRef<Map<string, Partial<Record<ParamId, number>>>>(new Map());
   const [pendingConsentPlugin, setPendingConsentPlugin] = useState<LoadedSandboxPlugin | null>(null);
   const [activeSandboxPlugins, setActiveSandboxPlugins] = useState<ActiveSandboxPluginInstance[]>([]);
@@ -781,6 +811,8 @@ export function App() {
   activeVowelRef.current = activeVowelId;
 
   const activePack = useMemo(() => getCharacterPack(targetCharacterId), [targetCharacterId]);
+  const activePackRef = useRef(activePack);
+  activePackRef.current = activePack;
   const activeCopy = useMemo(() => resolvePackCopy(activePack, locale), [activePack, locale]);
   const capabilities = manifest?.capabilities ?? EMPTY_CAPABILITIES;
   const outfitAccessoryIds = useMemo(
@@ -818,6 +850,50 @@ export function App() {
     [iphoneTrackerRef, isObsMode]
   );
 
+  const applyPartPatch = useCallback((patch: Record<string, boolean>, bulk = false) => {
+    const current = partStatesRef.current;
+    const rig = manifestRef.current;
+    const props = activePackRef.current.props;
+    const suspended = suspendedHandPropsRef.current;
+    const previousCount = suspended.size;
+    const resolved = resolvePartVisibilityWithRules(current,
+      withHandPropSuspension(current, patch, rig, props, suspended, bulk),
+      rig, props, { autoHiddenParts: autoHiddenPartsRef.current });
+    const diff: Record<string, boolean> = {};
+    for (const [id, state] of Object.entries(resolved)) {
+      if (current[id]?.visible !== state.visible) diff[id] = state.visible;
+    }
+    // Cancelling a suspended selection changes the controls even if every pixel stays the same.
+    if (Object.keys(diff).length || previousCount !== suspended.size) {
+      partStatesRef.current = resolved;
+      setPartStates(resolved);
+    }
+    return diff;
+  }, []);
+
+  const applyPreset = useCallback((id: string, broadcast = true) => {
+    const preset = EXPRESSION_PRESETS.find(e => e.id === id);
+    if (!preset) return;
+    const channels = expandPresetToFacialChannels(preset);
+    const params = { ...resolveExpressionParams(preset), ParamEyeLStarry: undefined, ParamEyeRStarry: undefined };
+    const { partPatch } = resolveFacialComposition({ ...channels, manifest: baseManifestRef.current ?? undefined });
+    setActiveExpressionId(id);
+    activeExpressionRef.current = id;
+    setActiveVowelId(null);
+    facialChannelsRef.current = channels;
+    setFacialChannels(channels);
+    targetExprRef.current = params;
+    if (petOpenRef.current) Object.assign(manualParamsRef.current, params);
+    applyPartPatch(partPatch);
+    if (broadcast) {
+      petSocketRef.current?.send({ type: 'frame:params', frame: {
+        source: 'manual', mouthOnly: false, params, partVisibility: partPatch, ts: Date.now(),
+      } });
+      pushSharedControl({ expressionId: id, partVisibility: partPatch });
+    }
+    return { params, partPatch };
+  }, [applyPartPatch, manualParamsRef, pushSharedControl]);
+
   const applyTrackingConfigPatch = useCallback(
     (patch: Partial<FaceTrackingConfig>) => {
       const next = mergeTrackingConfig(trackingConfigRef.current, patch);
@@ -848,7 +924,9 @@ export function App() {
   const captureHistorySnapshot = useCallback((label: string): HistorySnapshot => {
     return {
       label,
-      params: { ...manualParamsRef.current },
+      params: { ...manualParamsRef.current, ...targetExprRef.current },
+      facialChannels: facialChannelsRef.current,
+      suspendedHandProps: [...suspendedHandPropsRef.current],
       activeExpressionId: activeExpressionRef.current,
       activeVowelId: activeVowelRef.current,
       partStates: clonePartStates(partStatesRef.current),
@@ -872,6 +950,8 @@ export function App() {
     targetExprRef.current = null;
     manualParamsRef.current = { ...snap.params };
     setUiParams({ ...snap.params });
+    setFacialChannels(snap.facialChannels);
+    suspendedHandPropsRef.current = new Set(snap.suspendedHandProps);
     setActiveExpressionId(snap.activeExpressionId);
     setActiveVowelId(snap.activeVowelId);
     const restoredParts = clonePartStates(snap.partStates);
@@ -917,8 +997,8 @@ export function App() {
       activeExpressionId,
       trackingConfig,
       physicsConfig,
-      partStates,
-      manualParams: { ...manualParamsRef.current },
+      partStates: shownCharacterId === targetCharacterId ? partStates : {},
+      manualParams: { ...manualParamsRef.current, ...targetExprRef.current },
       ...overrides,
     }),
     [
@@ -927,6 +1007,7 @@ export function App() {
       manualParamsRef,
       partStates,
       physicsConfig,
+      shownCharacterId,
       targetCharacterId,
       trackingConfig,
       trackingMode,
@@ -1010,6 +1091,7 @@ export function App() {
   }, [
     activeExpressionId,
     buildPetSyncState,
+    facialChannels,
     partStates,
     petStatus.open,
     physicsConfig,
@@ -1177,6 +1259,10 @@ export function App() {
         for (const p of data.parts) {
           initialParts[p.id] = { visible: p.visible, opacity: p.opacity };
         }
+        const { partPatch } = resolveFacialComposition({ ...facialChannelsRef.current, manifest: baseData });
+        for (const [id, visible] of Object.entries(partPatch)) {
+          if (initialParts[id]) initialParts[id].visible = visible;
+        }
         if (isObsMode && syncedControlRef.current?.partVisibility) {
           for (const [partId, visible] of Object.entries(syncedControlRef.current.partVisibility)) {
             if (initialParts[partId]) {
@@ -1208,6 +1294,9 @@ export function App() {
         }
 
         if (!cancelled) {
+          stopGroove(false);
+          suspendedHandPropsRef.current.clear();
+          webcamOverlay.current = createWebcamFaceOverlay();
           baseManifestRef.current = baseData;
           availablePartsSetRef.current = new Set(baseData.parts.map((pt) => pt.id));
           autoHiddenPartsRef.current.clear();
@@ -1230,7 +1319,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [contextRestoreTick, isObsMode, physicsRef, showToast, syncHistoryMeta, targetCharacterId]);
+  }, [contextRestoreTick, isObsMode, physicsRef, showToast, stopGroove, syncHistoryMeta, targetCharacterId, webcamOverlay]);
 
   // Wear / take off user accessories on the loaded rig. Only a change of pictures rebuilds parts;
   // moving or resizing is applied in place by the effect below.
@@ -1428,8 +1517,11 @@ export function App() {
   }, [isObsMode]);
 
   useEffect(() => {
-    rendererRef.current?.updatePartState(partStates);
-  }, [partStates]);
+    // A React commit can arrive after the webcam frame. Keep its temporary
+    // sprite mask above the new base without saving it in undo or Pet state.
+    const cue = webcamOverlay.current(partStates, null, availablePartsSetRef.current, true);
+    rendererRef.current?.updatePartState(cue.parts ? { ...partStates, ...cue.parts } : partStates);
+  }, [partStates, webcamOverlay]);
 
   // Mouse pointer look-at on desktop (touch devices drive cursorTarget directly from canvas touch handlers)
   useEffect(() => {
@@ -1639,27 +1731,15 @@ export function App() {
       const dt = Math.max(0, Math.min((now - lastTime) / 1000, 0.05));
       lastTime = now;
 
-      if (targetExprRef.current) {
-        const alpha = 1 - Math.exp(-11 * dt);
-        let maxDiff = 0;
-        for (const [k, targetVal] of Object.entries(targetExprRef.current)) {
-          const id = k as ParamId;
-          const cur = manualParamsRef.current[id];
-          const next = lerp(cur, targetVal as number, alpha);
-          manualParamsRef.current[id] = next;
-          maxDiff = Math.max(maxDiff, Math.abs(next - (targetVal as number)));
-        }
-        if (maxDiff < 0.004) {
-          for (const [k, targetVal] of Object.entries(targetExprRef.current)) {
-            manualParamsRef.current[k as ParamId] = targetVal as number;
-          }
-          targetExprRef.current = null;
-        }
+      if (targetExprRef.current && interpolateExpression(manualParamsRef.current, targetExprRef.current, 1 - Math.exp(-11 * dt))) {
+        targetExprRef.current = null;
       }
 
       const mode = trackingModeRef.current;
       const working = workingParamsRef.current;
       Object.assign(working, manualParamsRef.current);
+      working.ParamEyeLStarry = manualParamsRef.current.ParamEyeLStarry;
+      working.ParamEyeRStarry = manualParamsRef.current.ParamEyeRStarry;
       let allowAutoBlink = true;
       let externalForce: PhysicsExternalForce | undefined;
 
@@ -1721,6 +1801,17 @@ export function App() {
         effectiveSource === 'iphone' &&
         iphoneStatusRef.current.connected;
 
+      const localWebcam = mode === 'webcam' && !mockTrackingRef.current?.enabled &&
+        !useIphoneNow && !iphoneWaiting && trackerRef.current.isRunning();
+      if (!localWebcam) {
+        const release = webcamOverlay.current(partStatesRef.current, undefined, availablePartsSetRef.current);
+        if (release.parts) {
+          rendererRef.current?.updatePartState(release.parts);
+          petSocketRef.current?.send({ type: 'frame:params', frame: {
+            source: 'mocap', mouthOnly: false, params: {}, partVisibility: release.visibility, ts: Date.now(),
+          } });
+        }
+      }
       if (mode === 'webcam' && mockTrackingRef.current?.enabled) {
         const mock = mockTrackingRef.current;
         latestTelemetry = mock.telemetry;
@@ -1753,70 +1844,30 @@ export function App() {
           Object.assign(working, tracked);
         }
 
-        // Apply debounced gesture part/expression swaps (Mode 1) and keep partStatesRef in sync immediately
-        let emittedPartVis: Record<string, boolean> | undefined;
-        let streamedExprParams: Partial<ParamValues> | undefined;
-        if (decision?.partPatch) {
-          const resolved = resolvePartVisibilityWithRules(
-            partStatesRef.current,
-            decision.partPatch,
-            curManifest,
-            activePackRef.current.props,
-            { autoHiddenParts: autoHiddenPartsRef.current }
-          );
-          const diff: Record<string, boolean> = {};
-          for (const [k, v] of Object.entries(resolved)) {
-            if (partStatesRef.current[k]?.visible !== v.visible) diff[k] = v.visible;
-          }
-          partStatesRef.current = resolved;
-          setPartStates(resolved);
-          if (Object.keys(diff).length > 0) emittedPartVis = diff;
+        let emittedPartVis = decision?.partPatch ? applyPartPatch(decision.partPatch) : undefined;
+        const preset = decision?.expressionId ? applyPreset(decision.expressionId, false) : undefined;
+        if (preset) {
+          emittedPartVis = { ...emittedPartVis, ...preset.partPatch };
+          working.ParamEyeStarry = preset.params.ParamEyeStarry ?? 0;
+          working.ParamEyeLStarry = working.ParamEyeRStarry = undefined;
         }
-        if (decision?.expressionId) {
-          const matchedExpr = EXPRESSION_PRESETS.find((e) => e.id === decision.expressionId);
-          if (matchedExpr) {
-            setActiveExpressionId(matchedExpr.id);
-            targetExprRef.current = resolveExpressionParams(matchedExpr);
-            // Immediately apply non-face-tracked accent params (like ParamEyeStarry) so starry eyes glow live!
-            if (typeof matchedExpr.params.ParamEyeStarry === 'number') {
-              working.ParamEyeStarry = matchedExpr.params.ParamEyeStarry;
-              streamedExprParams = { ParamEyeStarry: matchedExpr.params.ParamEyeStarry };
-            }
-            const altReset: Record<string, boolean> = {};
-            if (curManifest) {
-              for (const pt of curManifest.parts) {
-                if (pt.id.includes('_alt_')) altReset[pt.id] = false;
-              }
-            }
-            const exprPatch = { ...altReset, ...(matchedExpr.partOverrides ?? {}) };
-            if (Object.keys(exprPatch).length > 0) {
-              const resolvedExpr = resolvePartVisibilityWithRules(
-                partStatesRef.current,
-                exprPatch,
-                curManifest,
-                activePackRef.current.props,
-                { autoHiddenParts: autoHiddenPartsRef.current }
-              );
-              partStatesRef.current = resolvedExpr;
-              setPartStates(resolvedExpr);
-              emittedPartVis = { ...(emittedPartVis ?? {}), ...exprPatch };
-            }
-          }
+        const cue = webcamOverlay.current(partStatesRef.current, decision, availablePartsSetRef.current);
+        if (cue.parts) {
+          rendererRef.current?.updatePartState(cue.parts);
+          emittedPartVis = { ...emittedPartVis, ...cue.visibility };
         }
+        Object.assign(working, cue.params);
 
-        // Stream live 60fps mocap params + part switches to Stage LED iframe via /pet-ws
         mocapStreamAccumRef.current += dt;
-        if (tracked && (mocapStreamAccumRef.current >= 0.016 || emittedPartVis)) {
+        if ((tracked && mocapStreamAccumRef.current >= 0.016) || emittedPartVis) {
           mocapStreamAccumRef.current = 0;
-          const mergedStream = streamedExprParams ? { ...tracked, ...streamedExprParams } : tracked;
           petSocketRef.current?.send({
             type: 'frame:params',
             frame: {
-              source: 'mocap',
-              mouthOnly: false,
-              params: mergedStream,
-              ...(emittedPartVis ? { partVisibility: emittedPartVis } : {}),
-              ts: Date.now(),
+              source: 'mocap', mouthOnly: false,
+              params: { ...tracked, ...cue.params, ParamEyeStarry: working.ParamEyeStarry,
+                ParamEyeLStarry: working.ParamEyeLStarry, ParamEyeRStarry: working.ParamEyeRStarry },
+              partVisibility: emittedPartVis, ts: Date.now(),
             },
           });
         }
@@ -1880,19 +1931,41 @@ export function App() {
 
       // Active declarative / sandbox plugin motion timeline
       const pluginMotion = activePluginMotionRef.current;
-      if (!isPetOpen && pluginMotion) {
+      const groove = pluginMotion?.key === GROOVE_DANCE_MOTION.key;
+      if (pluginMotion && (!isPetOpen || groove)) {
         pluginMotion.elapsed += dt;
         const tSample = pluginMotion.loop
           ? pluginMotion.elapsed % Math.max(0.05, pluginMotion.durationSec)
           : pluginMotion.elapsed;
         const sampled = evaluateAgentKeyframes(pluginMotion.keyframes, tSample);
         for (const [k, v] of Object.entries(sampled)) {
-          if (typeof v === 'number') working[k as ParamId] = v;
+          if (typeof v === 'number') {
+            const id = k as ParamId;
+            working[id] = groove && id.startsWith('ParamHat') && hatTipPulseRef.current > 0
+              ? Math.max(working[id], v) : v;
+          }
         }
         if (!pluginMotion.loop && pluginMotion.elapsed >= pluginMotion.durationSec) {
           activePluginMotionRef.current = null;
           setActiveMotionKey(null);
         }
+      }
+
+      const release = grooveReleaseRef.current;
+      if (release && !pluginMotion) {
+        release.weight *= Math.exp(-12 * dt);
+        for (const [key, from] of Object.entries(release.params)) {
+          const id = key as ParamId;
+          working[id] = lerp(working[id], from, release.weight);
+        }
+        if (release.weight < .004) grooveReleaseRef.current = null;
+      } else if (pluginMotion) grooveReleaseRef.current = null;
+      if (isPetOpen && (groove || release)) {
+        const params: Partial<ParamValues> = {};
+        for (const key of Object.keys(GROOVE_DANCE_MOTION.keyframes[0].params) as ParamId[]) params[key] = working[key];
+        petSocketRef.current?.send({ type: 'frame:params', frame: {
+          source: 'mocap', mouthOnly: false, params, ts: Date.now(),
+        } });
       }
 
       // Active approved sandbox plugin parameter overrides (bounded & auto-cleared on stop)
@@ -2046,7 +2119,9 @@ export function App() {
         // Ignore if PiP window was already torn down
       }
     };
-  }, [audioRef, drawLandmarksOverlay, guestRuntimesRef, gyroTrackerRef, iphoneTrackerRef, isObsMode, liveParamsRef, mainHeldParamsRef, mainScratchParamsRef, mainViewRef, manualParamsRef, physicsRef, pipWindow, stageViewRef, trackerRef, workingParamsRef]);
+  }, [applyPartPatch, applyPreset, audioRef, drawLandmarksOverlay, guestRuntimesRef, gyroTrackerRef, iphoneTrackerRef,
+    isObsMode, liveParamsRef, mainHeldParamsRef, mainScratchParamsRef, mainViewRef, manualParamsRef, physicsRef,
+    pipWindow, stageViewRef, trackerRef, webcamOverlay, workingParamsRef]);
 
   const clearCamera = useCallback(() => {
     cameraStartRef.current = null;
@@ -2214,154 +2289,84 @@ export function App() {
     [applyTrackingConfigPatch]
   );
 
+  const changeVisibleParts = useCallback((patch: Record<string, boolean>, bulk = false) => {
+    const partVisibility = applyPartPatch(patch, bulk);
+    if (!Object.keys(partVisibility).length) return;
+    pushSharedControl({ partVisibility });
+    petSocketRef.current?.send({ type: 'frame:params', frame: {
+      source: 'manual', mouthOnly: false, params: {}, partVisibility, ts: Date.now(),
+    } });
+  }, [applyPartPatch, pushSharedControl]);
+
+  const changeGroupVisibility = useCallback((ids: string[], visible: boolean) => {
+    changeVisibleParts(Object.fromEntries(ids.map(id => [id, visible])), true);
+  }, [changeVisibleParts]);
+
   const handleChangePartState = useCallback(
     (id: string, patch: { visible?: boolean; opacity?: number }) => {
       if (typeof patch.visible === 'boolean') {
-        const hiddenByProp = activePackRef.current.props.some(
-          (p) => partStatesRef.current[p.id]?.visible && p.hidesParts?.includes(id)
-        );
-        if (!hiddenByProp) {
-          autoHiddenPartsRef.current.delete(id);
-        }
+        changeVisibleParts({ [id]: patch.visible });
       }
-      setPartStates((prev) => {
-        const nextPart = { ...(prev[id] ?? { visible: true, opacity: 1 }), ...patch };
-        if (typeof patch.visible === 'boolean') {
-          pushSharedControl({ partVisibility: { [id]: nextPart.visible } });
-        }
-        return { ...prev, [id]: nextPart };
-      });
+      const opacity = patch.opacity;
+      if (opacity !== undefined) setPartStates(prev => ({
+        ...prev, [id]: { ...(prev[id] ?? { visible: true }), opacity },
+      }));
     },
-    [pushSharedControl]
+    [changeVisibleParts]
   );
 
   const handleTogglePartGroup = useCallback(
     (groupLabel: string, partIds: string[], visible: boolean) => {
       pushHistory(groupLabel);
-      const visPatch: Record<string, boolean> = {};
-      for (const id of partIds) {
-        const hiddenByProp = activePackRef.current.props.some(
-          (p) => partStatesRef.current[p.id]?.visible && p.hidesParts?.includes(id)
-        );
-        if (!hiddenByProp) {
-          autoHiddenPartsRef.current.delete(id);
-        }
-      }
-      setPartStates((prev) => {
-        const next = { ...prev };
-        for (const id of partIds) {
-          next[id] = { ...(next[id] ?? { visible: true, opacity: 1 }), visible };
-          visPatch[id] = visible;
-        }
-        return next;
-      });
-      pushSharedControl({ partVisibility: visPatch });
+      changeGroupVisibility(partIds, visible);
       showToast(`${visible ? extras.toastGroupShown : extras.toastGroupHidden}: ${groupLabel}`, { canUndo: true });
     },
-    [extras.toastGroupHidden, extras.toastGroupShown, pushHistory, pushSharedControl, showToast]
+    [changeGroupVisibility, extras.toastGroupHidden, extras.toastGroupShown, pushHistory, showToast]
   );
+
+  const handleSelectPosePart = useCallback((partId: string) => {
+    const group = Object.values(baseManifestRef.current?.variantGroups ?? {}).find(g => g.partIds.includes(partId));
+    if (!group) return;
+    const active = !!partStatesRef.current[partId]?.visible;
+    if (active && group.defaultPartId === partId) return;
+    pushHistory(EXPRESSION_CONTROLS[locale].poses);
+    const patch = { [partId]: !active };
+    if (active && group.defaultPartId) patch[group.defaultPartId] = true;
+    changeVisibleParts(patch);
+  }, [changeVisibleParts, locale, pushHistory]);
 
   const handleToggleProp = useCallback(
     (propId: string) => {
       const prop = activePack.props.find((p) => p.id === propId);
       const label = prop ? resolvePropLabel(prop, locale) : propId;
-      const curVisible = !!partStatesRef.current[propId]?.visible;
-      const nextVisible = !curVisible;
+      const nextVisible = nextPropVisibility(partStatesRef.current, suspendedHandPropsRef.current, propId);
       pushHistory(label);
-      const nextStates = resolvePartVisibilityWithRules(
-        partStatesRef.current,
-        { [propId]: nextVisible },
-        baseManifestRef.current,
-        activePack.props,
-        { autoHiddenParts: autoHiddenPartsRef.current }
-      );
-      const visDiff: Record<string, boolean> = {};
-      for (const [k, v] of Object.entries(nextStates)) {
-        if (partStatesRef.current[k]?.visible !== v.visible) {
-          visDiff[k] = v.visible;
-        }
-      }
-      partStatesRef.current = nextStates;
-      setPartStates(nextStates);
-      pushSharedControl({ partVisibility: Object.keys(visDiff).length > 0 ? visDiff : { [propId]: nextVisible } });
-      petSocketRef.current?.send({
-        type: 'frame:params',
-        frame: {
-          source: 'mocap',
-          mouthOnly: false,
-          params: {},
-          partVisibility: Object.keys(visDiff).length > 0 ? visDiff : { [propId]: nextVisible },
-          ts: Date.now(),
-        },
-      });
+      changeVisibleParts({ [propId]: nextVisible });
       showToast(
         `${nextVisible ? extras.toastPropEnabled : extras.toastPropDisabled}: ${prop ? `${prop.icon} ` : ''}${label}`,
         { canUndo: true }
       );
     },
-    [activePack.props, extras.toastPropDisabled, extras.toastPropEnabled, locale, pushHistory, pushSharedControl, showToast]
+    [activePack.props, extras.toastPropDisabled, extras.toastPropEnabled, locale, pushHistory, changeVisibleParts, showToast]
   );
 
   const handleToggleAllProps = useCallback(
     (visible: boolean) => {
       if (activePack.props.length === 0) return;
       pushHistory(extras.propsTitle);
-      const rawPatch: Record<string, boolean> = {};
-      for (const prop of activePack.props) {
-        rawPatch[prop.id] = visible;
-      }
-      const nextStates = resolvePartVisibilityWithRules(
-        partStatesRef.current,
-        rawPatch,
-        baseManifestRef.current,
-        activePack.props,
-        { autoHiddenParts: autoHiddenPartsRef.current }
-      );
-      const visDiff: Record<string, boolean> = {};
-      for (const [k, v] of Object.entries(nextStates)) {
-        if (partStatesRef.current[k]?.visible !== v.visible) visDiff[k] = v.visible;
-      }
-      partStatesRef.current = nextStates;
-      setPartStates(nextStates);
-      pushSharedControl({ partVisibility: Object.keys(visDiff).length > 0 ? visDiff : rawPatch });
-      petSocketRef.current?.send({
-        type: 'frame:params',
-        frame: {
-          source: 'manual',
-          mouthOnly: false,
-          params: {},
-          partVisibility: Object.keys(visDiff).length > 0 ? visDiff : rawPatch,
-          ts: Date.now(),
-        },
-      });
+      changeGroupVisibility(activePack.props.map(prop => prop.id), visible);
       showToast(visible ? extras.toastPropsAllOn : extras.toastPropsAllOff, { canUndo: true });
     },
-    [activePack.props, extras.propsTitle, extras.toastPropsAllOff, extras.toastPropsAllOn, pushHistory, pushSharedControl, showToast]
+    [activePack.props, extras.propsTitle, extras.toastPropsAllOff, extras.toastPropsAllOn, pushHistory, changeGroupVisibility, showToast]
   );
 
   /** One tap takes every outfit accessory off; tapping again once all are off puts them back. */
   const handleToggleOutfitAccessories = useCallback(() => {
     if (outfitAccessoryIds.length === 0) return;
-    const visible = countWornOutfitAccessories(outfitAccessoryIds, partStatesRef.current) === 0;
+    const visible = countWornOutfitAccessories(outfitAccessoryIds,
+      selectedPartStates(partStatesRef.current, suspendedHandPropsRef.current)) === 0;
     pushHistory(extras.outfitAccessoriesTitle);
-    const visPatch: Record<string, boolean> = {};
-    for (const id of outfitAccessoryIds) {
-      visPatch[id] = visible;
-      const hiddenByProp = activePackRef.current.props.some(
-        (p) => partStatesRef.current[p.id]?.visible && p.hidesParts?.includes(id)
-      );
-      if (!hiddenByProp) {
-        autoHiddenPartsRef.current.delete(id);
-      }
-    }
-    setPartStates((prev) => {
-      const next = { ...prev };
-      for (const id of outfitAccessoryIds) {
-        next[id] = { ...(next[id] ?? { visible: true, opacity: 1 }), visible };
-      }
-      return next;
-    });
-    pushSharedControl({ partVisibility: visPatch });
+    changeGroupVisibility(outfitAccessoryIds, visible);
     showToast(visible ? extras.toastOutfitAccessoriesOn : extras.toastOutfitAccessoriesOff, { canUndo: true });
   }, [
     extras.outfitAccessoriesTitle,
@@ -2369,7 +2374,7 @@ export function App() {
     extras.toastOutfitAccessoriesOn,
     outfitAccessoryIds,
     pushHistory,
-    pushSharedControl,
+    changeGroupVisibility,
     showToast,
   ]);
 
@@ -2383,6 +2388,7 @@ export function App() {
       visPatch[p.id] = p.visible;
     }
     autoHiddenPartsRef.current.clear();
+    suspendedHandPropsRef.current.clear();
     partStatesRef.current = resetMap;
     setPartStates(resetMap);
     pushSharedControl({ partVisibility: visPatch });
@@ -2577,77 +2583,28 @@ export function App() {
     handleChangeMode('webcam');
   }, [applyTrackingConfigPatch, handleChangeMode, handleChangeTrackingSource]);
 
-  const handleSelectExpression = useCallback(
-    (id: string) => {
-      const preset = EXPRESSION_PRESETS.find((e) => e.id === id);
-      pushHistory(t.exprNames[id] ?? preset?.nameZh ?? id);
-      setActiveExpressionId(id);
-      setActiveVowelId(null);
-      if (preset) {
-        const resolvedParams = resolveExpressionParams(preset);
-        targetExprRef.current = resolvedParams;
-        if (petOpenRef.current) {
-          for (const [k, v] of Object.entries(resolvedParams)) {
-            if (typeof v === 'number') manualParamsRef.current[k as ParamId] = v;
-          }
-        }
-        // Apply alternative 3D eye/mouth overrides cleanly (resetting previous _alt_ parts on switch)
-        const curManifest = baseManifestRef.current;
-        if (curManifest) {
-          const altPatch: Record<string, boolean> = {};
-          for (const pt of curManifest.parts) {
-            if (pt.id.includes('_alt_')) altPatch[pt.id] = false;
-          }
-          if (preset.partOverrides) {
-            Object.assign(altPatch, preset.partOverrides);
-          }
-          if (Object.keys(altPatch).length > 0) {
-            const nextStates = resolvePartVisibilityWithRules(
-              partStatesRef.current,
-              altPatch,
-              curManifest,
-              activePackRef.current.props,
-              { autoHiddenParts: autoHiddenPartsRef.current }
-            );
-            partStatesRef.current = nextStates;
-            setPartStates(nextStates);
-            petSocketRef.current?.send({
-              type: 'frame:params',
-              frame: {
-                source: 'manual',
-                mouthOnly: false,
-                params: resolvedParams,
-                partVisibility: altPatch,
-                ts: Date.now(),
-              },
-            });
-          } else {
-            petSocketRef.current?.send({
-              type: 'frame:params',
-              frame: {
-                source: 'manual',
-                mouthOnly: false,
-                params: resolvedParams,
-                ts: Date.now(),
-              },
-            });
-          }
-        } else {
-          petSocketRef.current?.send({
-            type: 'frame:params',
-            frame: {
-              source: 'manual',
-              mouthOnly: false,
-              params: resolvedParams,
-              ts: Date.now(),
-            },
-          });
-        }
-      }
-      pushSharedControl({ expressionId: id });
-    },
-    [manualParamsRef, pushHistory, pushSharedControl, t.exprNames]
-  );
+  const handleSelectExpression = useCallback((id: string) => {
+    pushHistory(t.exprNames[id] ?? id);
+    applyPreset(id);
+  }, [applyPreset, pushHistory, t.exprNames]);
+
+  const handleSelectFacialChannel = useCallback((channel: keyof FacialValues, value: EyeChannelValue | MouthChannelValue) => {
+    pushHistory(EXPRESSION_CONTROLS[locale][value]);
+    const { channels, activeId, params, resets, partPatch } = resolveFacialChannelChange(
+      facialChannelsRef.current, channel, value, activeExpressionRef.current, baseManifestRef.current);
+    facialChannelsRef.current = channels;
+    setFacialChannels(channels);
+    activeExpressionRef.current = activeId;
+    setActiveExpressionId(activeId);
+    if (channel === 'mouth') setActiveVowelId(null);
+    applyPartPatch(partPatch);
+    targetExprRef.current = { ...targetExprRef.current, ...params };
+    Object.assign(manualParamsRef.current, petOpenRef.current ? params : resets);
+    petSocketRef.current?.send({ type: 'frame:params', frame: {
+      source: 'manual', mouthOnly: false, params, partVisibility: partPatch, ts: Date.now(),
+    } });
+    pushSharedControl({ partVisibility: partPatch });
+  }, [applyPartPatch, locale, manualParamsRef, pushHistory, pushSharedControl]);
 
   const handleSelectVowel = useCallback((vowel: VowelPreset) => {
     setActiveVowelId(vowel.id);
@@ -2709,7 +2666,14 @@ export function App() {
 
   const handleResetParams = useCallback(() => {
     pushHistory(t.reset);
-    const def = createDefaultParams();
+    stopGroove(false);
+    hatTipPulseRef.current = 0;
+    const def = { ...createDefaultParams(), ParamEyeLStarry: undefined, ParamEyeRStarry: undefined };
+    const channels = expandPresetToFacialChannels(EXPRESSION_PRESETS.find(p => p.id === 'default'));
+    setFacialChannels(channels);
+    const { partPatch } = resolveFacialComposition({ ...channels, manifest: baseManifestRef.current ?? undefined });
+    applyPartPatch(partPatch);
+    pushSharedControl({ expressionId: 'default', partVisibility: partPatch });
     manualParamsRef.current = def;
     targetExprRef.current = null;
     physicsRef.current.reset();
@@ -2722,11 +2686,12 @@ export function App() {
         state: buildPetSyncState({
           activeExpressionId: 'default',
           manualParams: def,
+          partStates: partStatesRef.current,
         }),
       });
     }
     showToast(t.toastParamsReset, { canUndo: true });
-  }, [buildPetSyncState, manualParamsRef, physicsRef, pushHistory, showToast, t.reset, t.toastParamsReset]);
+  }, [applyPartPatch, buildPetSyncState, manualParamsRef, physicsRef, pushHistory, pushSharedControl, showToast, stopGroove, t.reset, t.toastParamsReset]);
 
   const handleResetView = useCallback(() => {
     setRenderOptions((p) => ({
@@ -3118,14 +3083,7 @@ export function App() {
           if (syncedPack) {
             setTargetCharacterId(syncedPack.id);
           }
-          if (ctrl.expressionId) {
-            setActiveExpressionId(ctrl.expressionId);
-            setActiveVowelId(null);
-            const preset = EXPRESSION_PRESETS.find((e) => e.id === ctrl.expressionId);
-            if (preset) {
-              targetExprRef.current = resolveExpressionParams(preset);
-            }
-          }
+          if (ctrl.expressionId) applyPreset(ctrl.expressionId, false);
           if (ctrl.partVisibility && typeof ctrl.partVisibility === 'object') {
             const visPatch = ctrl.partVisibility;
             setPartStates((prev) => {
@@ -3149,14 +3107,7 @@ export function App() {
         onHotkey: (hk) => {
           if (hk >= 1 && hk <= EXPRESSION_PRESETS.length) {
             const preset = EXPRESSION_PRESETS[hk - 1];
-            if (preset) {
-              setActiveExpressionId(preset.id);
-              setActiveVowelId(null);
-              targetExprRef.current = resolveExpressionParams(preset);
-              if (!isObsMode) {
-                pushSharedControl({ expressionId: preset.id });
-              }
-            }
+            if (preset) applyPreset(preset.id, !isObsMode);
           }
         },
       });
@@ -3167,10 +3118,8 @@ export function App() {
       cancelled = true;
       tracker.unsubscribe();
     };
-  }, [iphoneTrackerRef, isObsMode, pushSharedControl, shouldProbeBridge, trackerRef]);
+  }, [applyPreset, iphoneTrackerRef, isObsMode, shouldProbeBridge, trackerRef]);
 
-  const activePackRef = useRef(activePack);
-  activePackRef.current = activePack;
 
   // Local dev Agent Driver WebSocket bridge (Issue #54: AI Agent as Live2D Nakanohito)
   useEffect(() => {
@@ -3194,63 +3143,8 @@ export function App() {
           canRecord: typeof MediaRecorder !== 'undefined',
         };
       },
-      onExpression: (expressionId) => {
-        const preset = EXPRESSION_PRESETS.find((e) => e.id === expressionId);
-        if (!preset) return;
-        const resolvedParams = resolveExpressionParams(preset);
-        setActiveExpressionId(preset.id);
-        setActiveVowelId(null);
-        targetExprRef.current = resolvedParams;
-        if (petOpenRef.current) {
-          for (const [k, v] of Object.entries(resolvedParams)) {
-            if (typeof v === 'number') manualParamsRef.current[k as ParamId] = v;
-          }
-        }
-        const curManifest = baseManifestRef.current;
-        let syncedAltPatch: Record<string, boolean> | undefined;
-        if (curManifest) {
-          const altPatch: Record<string, boolean> = {};
-          for (const pt of curManifest.parts) {
-            if (pt.id.includes('_alt_')) altPatch[pt.id] = false;
-          }
-          if (preset.partOverrides) Object.assign(altPatch, preset.partOverrides);
-          if (Object.keys(altPatch).length > 0) {
-            const nextStates = resolvePartVisibilityWithRules(
-              partStatesRef.current,
-              altPatch,
-              curManifest,
-              activePackRef.current.props,
-              { autoHiddenParts: autoHiddenPartsRef.current }
-            );
-            partStatesRef.current = nextStates;
-            setPartStates(nextStates);
-            syncedAltPatch = altPatch;
-          }
-        }
-        petSocketRef.current?.send({
-          type: 'frame:params',
-          frame: {
-            source: 'manual',
-            mouthOnly: false,
-            params: resolvedParams,
-            ...(syncedAltPatch ? { partVisibility: syncedAltPatch } : {}),
-            ts: Date.now(),
-          },
-        });
-        pushSharedControl({ expressionId: preset.id });
-      },
-      onProps: (propsPatch) => {
-        const nextStates = resolvePartVisibilityWithRules(
-          partStatesRef.current,
-          propsPatch,
-          baseManifestRef.current,
-          activePackRef.current.props,
-          { autoHiddenParts: autoHiddenPartsRef.current }
-        );
-        partStatesRef.current = nextStates;
-        setPartStates(nextStates);
-        pushSharedControl({ partVisibility: propsPatch });
-      },
+      onExpression: (expressionId) => { applyPreset(expressionId); },
+      onProps: changeVisibleParts,
       onCharacter: (charId) => {
         const matched = findCharacterPack(charId);
         if (!matched) return;
@@ -3267,7 +3161,7 @@ export function App() {
         agentDriverRef.current = null;
       }
     };
-  }, [manualParamsRef, pushSharedControl]);
+  }, [applyPreset, changeVisibleParts, pushSharedControl]);
 
   useEffect(() => {
     agentDriverRef.current?.notifyCapabilitiesChanged();
@@ -3869,6 +3763,8 @@ export function App() {
     targetCharacterId,
   ]);
 
+  const controlPartStates = useMemo(() => selectedPartStates(partStates, suspendedHandPropsRef.current), [partStates]);
+
   return (
     <div
       className={
@@ -3933,12 +3829,19 @@ export function App() {
           {!holoCardOpen && (
             <>
               <TrackingDock
+                manifest={manifest}
+                capabilities={capabilities}
+                facialChannels={facialChannels}
+                onSelectFacialChannel={handleSelectFacialChannel}
+                onSelectPosePart={handleSelectPosePart}
+                grooveActive={grooveActive}
+                onToggleGrooveDance={handleToggleGrooveDance}
                 activeExpressionId={activeExpressionId}
                 onSelectExpression={handleSelectExpression}
                 activeVowelId={activeVowelId}
                 onSelectVowel={handleSelectVowel}
                 characterProps={activePack.props}
-                partStates={partStates}
+                partStates={controlPartStates}
                 onToggleProp={handleToggleProp}
                 onToggleAllProps={handleToggleAllProps}
                 outfitAccessoryIds={outfitAccessoryIds}
@@ -3978,7 +3881,7 @@ export function App() {
                 onChangeParam={handleChangeParam}
                 onResetParamGroup={handleResetParamGroup}
                 manifest={manifest}
-                partStates={partStates}
+                partStates={controlPartStates}
                 onChangePartState={handleChangePartState}
                 onTogglePartGroup={handleTogglePartGroup}
                 onResetParts={handleResetParts}
@@ -4018,6 +3921,12 @@ export function App() {
           }
         >
         <MobileStudioChrome
+          facialChannels={facialChannels}
+          onSelectFacialChannel={handleSelectFacialChannel}
+          onSelectPosePart={handleSelectPosePart}
+          grooveActive={grooveActive}
+          onToggleGrooveDance={handleToggleGrooveDance}
+          onTriggerHatTip={handleTriggerHatTip}
           activeCharacterId={targetCharacterId}
           onSelectCharacter={handleSelectCharacter}
           characterLoading={isSwitchingCharacter}
@@ -4070,7 +3979,7 @@ export function App() {
           onChangeParam={handleChangeParam}
           onResetParams={handleResetParams}
           manifest={manifest}
-          partStates={partStates}
+          partStates={controlPartStates}
           onChangePartState={handleChangePartState}
           physicsConfig={physicsConfig}
           onChangePhysics={handleChangePhysics}
@@ -4671,7 +4580,7 @@ export function App() {
           activeExpressionId={activeExpressionId}
           onSelectExpression={handleSelectExpression}
           characterProps={activePack.props}
-          partStates={partStates}
+          partStates={controlPartStates}
           onToggleProp={handleToggleProp}
           onToggleAllProps={handleToggleAllProps}
           outfitAccessoryIds={outfitAccessoryIds}

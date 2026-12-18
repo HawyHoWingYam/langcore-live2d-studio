@@ -1768,3 +1768,68 @@ test('main-thread fallback uses the same capture clock, gesture decisions and ca
   video.tick(100);
   assert.equal(camera.sampleGestures().faceCue, null);
 });
+
+for (const path of ['worker', 'parallel', 'main']) {
+  test(path + ' maps hand and pose arms independently and rejects late, stale and previous-generation gestures', async t => {
+    const h = harness(t, path === 'parallel');
+    const { camera, clock, video, workers } = h;
+    let evidence;
+    if (path === 'main') {
+      camera.inference = null;
+      camera.tracker.start = async () => { camera.tracker.running = true; video.srcObject = fakeStream(); };
+      camera.tracker.resetProjectionMode = () => true;
+      camera.tracker.step = (_, opts) => ({
+        telemetry: { fps: 30 },
+        measurements: { ...evidence, frameAt: clock.now, calibrationGen: opts.calibrationGen },
+      });
+    }
+    await h.start('upper');
+    const hand = { side: 'L', landmarks: [{ x: .32, y: .25 }], gestureName: 'Victory', gestureScore: .95 };
+    function tick(fields) {
+      evidence = { ...sample(), ...fields };
+      // Parallel inference alternates pose and hand slots on successive camera frames.
+      if (path === 'parallel') {
+        video.tick(50);
+        workers[0].result(workers[0].last('frame'), sample());
+      }
+      video.tick(path === 'parallel' ? 50 : 100);
+      for (const [index, worker] of workers.entries()) {
+        const frame = worker.last('frame');
+        if (!frame || frame.frame.closes) continue;
+        if (path !== 'parallel') worker.result(frame, evidence);
+        else if (index === 0) worker.result(frame, sample());
+        else if (index === 1) worker.result(frame, { face: false, params: {}, handObservations: fields.handObservations });
+        else worker.result(frame, { face: false, params: fields.params ?? {}, pose: fields.pose });
+      }
+    }
+    for (let i = 0; i < 4; i++) tick({ handObservations: [hand] });
+    const raised = camera.sample().ParamArmL;
+    assert.ok(raised > .9);
+    assert.deepEqual(camera.sampleGestures().partPatch, { arm_L: true });
+    const late = { face: false, handObservations: [{ ...hand, landmarks: [{ x: .32, y: .94 }] }],
+      detector: path === 'parallel' ? 'hand' : undefined, params: {}, frameAt: clock.now - 1 };
+    camera.accept(late, 30, 0);
+    assert.equal(camera.sample().ParamArmL, raised);
+    tick({ pose: true, params: { ParamArmR: -.65 } });
+    assert.equal(camera.sample().ParamArmR, -.65);
+    const gen = camera.calibrationGen;
+    await camera.configure('upper', { calibrate: true });
+    assert.ok(camera.calibrationGen > gen);
+    camera.accept({ ...late, calibrationGen: gen, frameAt: clock.now + 1 }, 30, 0);
+    assert.equal(camera.sampleGestures(), null);
+    assert.equal(camera.sample().ParamArmL, raised);
+    const mirrored = !camera.cfg.mirror;
+    await camera.configure('upper', { mirrored });
+    assert.equal(camera.cfg.mirror, mirrored);
+    assert.equal(camera.hands.length, 0);
+    camera.sampleGestures(); // consume the previous arm release
+    const at = clock.now + 1;
+    clock.now = at + 251;
+    camera.accept({ ...late, frameAt: at, calibrationGen: camera.calibrationGen }, 30, 0);
+    assert.equal(camera.sampleGestures(), null);
+    assert.equal(camera.trackingSnapshot().activeGesture, null);
+    tick({ handObservations: [{ ...hand, side: 'R' }] });
+    assert.equal(camera.sampleGestures().partPatch, null);
+    assert.ok(camera.sample().ParamArmR > .9);
+  });
+}
