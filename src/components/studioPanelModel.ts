@@ -276,7 +276,11 @@ export function resolveWebcamFace(decision: GestureDecision, availableParts: Rea
   if (overrides?.ParamEyeLOpen === 0 || (overrides && faceCue === 'wink_L')) channels.leftEye = 'closed';
   if (overrides?.ParamEyeROpen === 0 || (overrides && faceCue === 'wink_R')) channels.rightEye = 'closed';
   const { partPatch, paramOverrides } = resolveFacialComposition({ ...channels, availableParts });
-  return { partPatch, params: { ...paramOverrides, ...overrides } };
+  const params = { ...paramOverrides, ...overrides };
+  // Leave live blinks to the webcam unless the cue explicitly closes an eye.
+  if (params.ParamEyeLOpen !== 0) delete params.ParamEyeLOpen;
+  if (params.ParamEyeROpen !== 0) delete params.ParamEyeROpen;
+  return { partPatch, params };
 }
 
 type Parts = Record<string, { visible: boolean; opacity: number }>;

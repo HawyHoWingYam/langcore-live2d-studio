@@ -640,6 +640,67 @@ test('a bowl protects both hands including its opposite auto-arm', () => {
   assert.deepEqual(patches.at(-1), partPatch);
 });
 
+function checkSettledEyes(actor, held, left, right, snapshot, at = 1000) {
+  let frame;
+  for (let t = at - 950; t <= at; t += 50) frame = actor.sample(t, .05, held, snapshot);
+  for (const [key, expected] of [['ParamEyeLOpen', left], ['ParamEyeROpen', right]]) {
+    assert.ok(Math.abs(frame.params[key] - expected) < .001,
+      `${key} at ${at} ms: expected ${expected}, got ${frame.params[key]}`);
+  }
+  return frame;
+}
+
+test('heart eyes preserve webcam blinks during and after director grace', () => {
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper', expression: 'heart_eyes' }, 0);
+  const held = { ParamEyeLOpen: .05, ParamEyeROpen: .05 };
+  for (const at of [1000, 4000]) {
+    const frame = checkSettledEyes(actor, held, .05, .05, undefined, at);
+    assert.equal(frame.allowAutoBlink, false);
+    assert.ok(frame.expressionParts.eye_L_alt_heart && frame.expressionParts.eye_R_alt_heart);
+  }
+});
+
+test('normal and heart channels preserve a full webcam blink and the right heart sprite', () => {
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper', leftEye: 'normal', rightEye: 'heart' }, 0);
+  const frame = checkSettledEyes(actor, { ParamEyeLOpen: 0, ParamEyeROpen: 0 }, 0, 0);
+  assert.equal(frame.expressionParts.eye_R_alt_heart, true);
+});
+
+test('both_heart gesture shows heart eyes without reopening a webcam blink', () => {
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper' }, 0);
+  const snapshot = { gesture: 'both_heart', expressionId: 'heart_eyes' };
+  const frame = checkSettledEyes(actor, { ParamEyeLOpen: 0, ParamEyeROpen: 0 }, 0, 0, snapshot);
+  assert.ok(frame.expressionParts.eye_L_alt_heart && frame.expressionParts.eye_R_alt_heart);
+});
+
+test('an explicit closed eye overrides only its own webcam eyelid', () => {
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper', leftEye: 'closed', rightEye: 'heart' }, 0);
+  const frame = checkSettledEyes(actor, { ParamEyeLOpen: 1, ParamEyeROpen: .1 }, 0, .1);
+  assert.equal(frame.expressionParts.eye_R_alt_heart, true);
+});
+
+test('manual and untracked eyes use composed openness while name reading stays attentive', () => {
+  const blink = { ParamEyeLOpen: 0, ParamEyeROpen: 0 };
+  for (const [mode, held, left, right] of [
+    ['manual', blink, 1, 1.05],
+    ['upper', undefined, 1, 1.05],
+    ['upper', { ParamEyeLOpen: 0 }, 0, 1.05],
+    ['upper', { ParamEyeROpen: .2 }, 1, .2],
+  ]) {
+    const { actor } = fixture();
+    actor.configure({ seq: 1, mode, leftEye: 'heart', rightEye: 'starry' }, 0);
+    checkSettledEyes(actor, held, left, right);
+  }
+  const { actor } = fixture();
+  actor.configure({ seq: 1, mode: 'upper', leftEye: 'closed', rightEye: 'starry' }, 0);
+  actor.audio({ ...start, nameReading: true }, 0);
+  checkSettledEyes(actor, blink, 1, 1);
+});
+
 test('director amused and wink close and smoothly release over live camera eyes', () => {
   for (const expression of ['amused', 'wink']) {
     const { actor } = fixture();

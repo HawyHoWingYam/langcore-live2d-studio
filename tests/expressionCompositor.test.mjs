@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
 import { resolvePartVisibilityWithRules } from '../src/engine/gestureStateMachine.ts';
 import { extractPoseQuickItems, getAvailableFacialChannelOptions, GROOVE_DANCE_MOTION, poseLabelKey,
-  interpolateExpression, remoteExpressionParams, createWebcamFaceOverlay, withHandPropSuspension,
+  interpolateExpression, remoteExpressionParams, createWebcamFaceOverlay, resolveWebcamFace, withHandPropSuspension,
   createPetExpressionState, nextPropVisibility, selectedPartStates, resolveFacialChannelChange
 } from '../src/components/studioPanelModel.ts';
 import { EXPRESSION_CONTROLS } from '../src/components/studioI18nExtras.ts';
@@ -152,6 +152,29 @@ test('all 343 parsed mascot face combinations compose as three disjoint patches'
     assert.equal(p.ParamEyeROpen === 0, r === 'closed');
     if (m === 'yawn') assert.equal(p.ParamMouthFunnel, .92);
     assert.ok(Object.values(p).every(Number.isFinite));
+  }
+});
+
+test('webcam face cues leave openness to tracking except for explicit winks and Victory winks', () => {
+  const ids = new Set(mascot.parts.map(p => p.id));
+  for (const faceCue of ['cry', 'shocked', 'surprised']) {
+    const facialChannels = expandPresetToFacialChannels(EXPRESSION_PRESETS.find(p => p.id === faceCue));
+    const { params, partPatch } = resolveWebcamFace({ faceCue, facialChannels }, ids);
+    for (const side of ['L', 'R']) {
+      assert.equal(`ParamEye${side}Open` in params, false, faceCue);
+      if (faceCue === 'surprised') assert.equal(params[`ParamEye${side}Starry`], 1);
+      else assert.equal(partPatch[`eye_${side}_alt_${facialChannels.leftEye}`], true);
+    }
+  }
+  for (const [side, other] of [['L', 'R'], ['R', 'L']]) {
+    const closed = `ParamEye${side}Open`, live = `ParamEye${other}Open`;
+    for (const decision of [{ faceCue: `wink_${side}` }, { gesture: `victory_${other}` }]) {
+      const faceParamOverrides = { [closed]: 0, [live]: 1, [`ParamEye${side}Smile`]: .85 };
+      const { params } = resolveWebcamFace({ ...decision, faceParamOverrides }, ids);
+      assert.equal(params[closed], 0);
+      assert.equal(live in params, false);
+      assert.equal(params[`ParamEye${side}Smile`], .85);
+    }
   }
 });
 

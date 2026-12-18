@@ -646,7 +646,12 @@ export class StagePerformance {
     }
     const composed = resolveFacialComposition({ ...channels, availableParts: this.availableParts,
       suppressAltMouth: externalAudioOwnsMouth });
-    Object.assign(out, composed.paramOverrides);
+    // Only an explicit closure can override a tracked eyelid.
+    for (const [key, value] of Object.entries(composed.paramOverrides)) {
+      if (camera && !naming && (key === 'ParamEyeLOpen' || key === 'ParamEyeROpen') &&
+          held?.[key] !== undefined && value !== 0) continue;
+      out[key as keyof ParamValues] = value;
+    }
     for (const side of ['L', 'R'] as const) {
       const open = `ParamEye${side}Open` as const;
       const smile = `ParamEye${side}Smile` as const;
