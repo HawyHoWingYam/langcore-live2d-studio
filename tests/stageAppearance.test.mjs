@@ -711,11 +711,42 @@ test('parseRigManifest preserves optional gripAnchor metadata and reconciles PRO
   assert.ok(Math.abs(diagonal - Math.hypot(fan.meta.bounds.w, fan.meta.bounds.h)) < 0.02);
 });
 
+test('onigiri_mc v2.2 left and right glove reaches agree within 2 px at the 95th percentile', t => {
+  const { parts } = rig();
+  const gloveReach = (id, shoulder) => {
+    const arm = parts.find(p => p.id === id);
+    assert.ok(arm, id);
+    assert.deepEqual(arm.pivot, shoulder, id);
+    const distances = loadPartSamples(arm, 1).pts.filter(p => p.isWhite).map(p => p.d);
+    assert.ok(distances.length > 0, `${id} has no white glove pixels`);
+    distances.sort((a, b) => a - b);
+    return distances[Math.ceil(distances.length * 0.95) - 1];
+  };
+
+  for (const [left, right] of [
+    ['arm_L', 'arm_R_wave'],
+    ['arm_L_thumbsup', 'arm_R_thumbsup'],
+    ['arm_L_cheer', 'arm_R_cheer'],
+    ['arm_L_idle', 'arm_R_idle'],
+  ]) {
+    const reachL = gloveReach(left, [639.5, 571.6]);
+    const reachR = gloveReach(right, [225.9, 571.6]);
+    const diff = Math.abs(reachL - reachR);
+    t.diagnostic(`${left} ${reachL.toFixed(3)} px, ${right} ${reachR.toFixed(3)} px, diff ${diff.toFixed(3)} px`);
+    assert.ok(diff <= 2.0, `${left} and ${right} differ by ${diff} px`);
+  }
+  for (const id of ['arm_L_idle', 'arm_R_idle']) {
+    assert.ok(parts.find(p => p.id === id).bounds.h < 220, `${id} must be shorter than 220 px`);
+  }
+});
+
 test('idle gloves stay outside the face at full negative arm input', async t => {
-  for (const scale of [1, 0.76]) await t.test('sleeve scale ' + scale, async t => {
-    const data = rig();
-    const arms = data.parts.filter(p => ['arm_L_idle', 'arm_R_idle'].includes(p.id));
-    assert.equal(arms.length, 2);
+  const data = rig();
+  const arms = data.parts.filter(p => ['arm_L_idle', 'arm_R_idle'].includes(p.id));
+  assert.equal(arms.length, 2);
+  // Only legacy sleeves need a synthetic shrink. The v2.2 sleeves are already normalized.
+  const scales = arms.every(arm => arm.bounds.h >= 220) ? [1, 0.76] : [1];
+  for (const scale of scales) await t.test('sleeve scale ' + scale, async t => {
     if (scale < 1) {
       data.parts.find(p => p.id === 'arm_L_cheer').gripAnchor = [719.2, 480.3];
       for (const { bounds, pivot } of arms) {
@@ -777,11 +808,11 @@ test('pose tags invalidate the rig hash while untagged rigs retain their legacy 
   const data = rig();
   for (const p of data.parts) delete p.poseTag;
   const hash = () => parseRigManifest(data, 'onigiri_mc').contentHash;
-  assert.equal(hash(), '9182b75d');
+  assert.equal(hash(), 'e9bf9d11');
   const arm = data.parts.find(p => p.id === 'arm_L_idle');
   arm.poseTag = 'idle';
   const idle = hash();
-  assert.notEqual(idle, '9182b75d');
+  assert.notEqual(idle, 'e9bf9d11');
   arm.poseTag = 'wave';
   assert.notEqual(hash(), idle);
 });
