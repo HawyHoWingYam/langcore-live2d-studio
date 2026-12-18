@@ -212,3 +212,43 @@ test('StageObservations and FullBodyMocapTracker report actual GPU vs CPU delega
   tracker.dispose();
   assert.deepEqual(tracker.getDelegates(), { face: null, hand: null, pose: null });
 });
+
+test('quiet I and U open above the audible floor while silence and aligned REST close', () => {
+  for (const viseme of ['I', 'U', 'REST']) {
+    const marks = [{ startMs: 0, endMs: 50, viseme, aligned: true }];
+    const open = level => stageMouth(marks, 10, level).ParamMouthOpenY;
+    assert.equal(open(0.02499), 0);
+    for (const level of [0.025, 0.72]) {
+      const root = Math.sqrt(level);
+      assert.equal(open(level), viseme === 'REST' ? 0 : root * open(1) + 0.075 * (1 - root));
+    }
+  }
+});
+
+test('approximation clips pronunciation, shares a cue budget and skips timed alignment', () => {
+  const span = { lang: 'yue', text: '\u597d', jyutping: ' '.repeat(4096) + 'aa3' };
+  assert.equal(buildStageMouthMarks('', 100, [span])[0].viseme, null);
+  const huge = { ...span, text: span.text.repeat(2048) };
+  // Two full spans exhaust the budget. Remaining spans each have fallback weight one.
+  const marks = buildStageMouthMarks('', 4096 + 254, Array(256).fill(huge));
+  assert.equal(marks.length, MAX_CUE_VISEMES);
+  assert.equal(marks.at(-1).endMs, 2048);
+  const timed = { ...huge, endMs: 10, visemes: alignedSegment(0, 1).visemes };
+  const mixed = buildStageMouthMarks('', 4107, [timed, huge, huge, huge]);
+  assert.equal(mixed[1].endMs, 11);
+});
+
+test('large mark lists match linear lookup across nested overlaps, ties, gaps and unsorted starts', () => {
+  const span = alignedSegment(0, 80);
+  span.visemes[2].endMs = 480;
+  span.visemes[3].startMs = 20;
+  span.visemes[6].viseme = 'REST';
+  span.visemes[51].endMs = 513;
+  for (const visemes of [span.visemes, [...span.visemes].reverse()]) {
+    const marks = buildStageMouthMarks('', 800, [{ ...span, visemes }]);
+    const linear = marks.slice();
+    for (let ms = -1; ms <= 801; ms++) {
+      assert.deepEqual(stageMouth(marks, ms, 0.72), stageMouth(linear, ms, 0.72));
+    }
+  }
+});

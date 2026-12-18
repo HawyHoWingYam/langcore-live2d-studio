@@ -1,3 +1,5 @@
+import { Readable } from 'node:stream';
+import { createPresenceDevMiddleware, presenceDevPlugin } from '../server/presenceDevPlugin.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
@@ -157,4 +159,29 @@ test('buildStarHistoryUpstreamUrl normalizes theme and rolls cache bucket every 
 
   const sanitized = new URL(buildStarHistoryUpstreamUrl('evil<script>', t0));
   assert.equal(sanitized.searchParams.get('theme'), null);
+});
+
+function postDev(middleware, body = '', remoteAddress = '::1', origin, host = 'localhost:5173') {
+  const req = Object.assign(Readable.from([Buffer.from(body).subarray(0, 5), Buffer.from(body).subarray(5)]), {
+    method: 'POST', url: '/api/iphone/control', socket: { remoteAddress }, headers: { host, origin },
+  });
+  return new Promise(resolve => middleware(req, {
+    statusCode: 200, setHeader() {},
+    end(json) { resolve([this.statusCode, JSON.parse(json)]); },
+  }));
+}
+
+test('presence dev middleware enforces local access and byte limits', async t => {
+  const plugin = presenceDevPlugin();
+  assert.equal(plugin.apply, 'serve');
+  assert.ok(!('configurePreviewServer' in plugin));
+  const middleware = createPresenceDevMiddleware();
+  const denied = [403, { ok: false, error: 'LOCAL_ONLY' }];
+  assert.deepEqual(await postDev(middleware, '', '192.168.1.4'), denied);
+  assert.deepEqual(await postDev(middleware, '', '::1', 'https://foreign.example'), denied);
+  assert.deepEqual(await postDev(middleware, '', '::1', undefined, 'foreign.example'), denied);
+  const limit = 1024;
+  assert.deepEqual(await postDev(middleware, '\u00e9'.repeat(limit / 2) + 'x'),
+    [413, { ok: false, error: 'PAYLOAD_TOO_LARGE' }]);
+  assert.deepEqual(await postDev(middleware, '{"id":"local-client"}'.padEnd(limit)), [200, { count: 1 }]);
 });

@@ -1792,7 +1792,7 @@ export class Live2DWebGLRenderer {
     if (poseTag === 'idle') {
       // Idle hangs almost straight down (+75deg/+104deg): negative swings bury into tuxedo,
       // large positive swings extend far horizontally (tightened under outward body roll).
-      minRaise = -0.07;
+      minRaise = 0;
       maxRaise = Math.max(0.24, 0.40 - outwardLean * 0.65);
       physWeight = 0.45;
       flexScale = 0.08;

@@ -123,7 +123,7 @@ test('fifteen synthetic minutes of switching between speech and silence leave no
 
 // Use the actual TypeScript geometry implementation. Only texture decoding
 // and GPU submissions are stubbed; no GPU, browser, camera or server is needed.
-async function geometry(t) {
+async function geometry(t, data = rig()) {
   const { outputFiles } = await build({
     stdin: {
       contents: "export { Live2DWebGLRenderer } from './webglRenderer'; export { Live2DPhysicsEngine } from './physics';",
@@ -141,7 +141,6 @@ async function geometry(t) {
   };
   const engine = new Live2DWebGLRenderer(canvas);
   t.after(() => { engine.dispose(); globalThis.Image = previous; });
-  const data = rig();
   await engine.loadRig(data);
   const stage = new StageAppearance(props, { style: {} }, parts => engine.updatePartState(parts));
   stage.load(data);
@@ -706,4 +705,79 @@ test('parseRigManifest preserves optional gripAnchor metadata and reconciles PRO
   const fan = part('prop_matsuri_fan');
   const diagonal = Math.hypot(fan.deformedPositions.at(-2) - fan.deformedPositions[0], fan.deformedPositions.at(-1) - fan.deformedPositions[1]);
   assert.ok(Math.abs(diagonal - Math.hypot(fan.meta.bounds.w, fan.meta.bounds.h)) < 0.02);
+});
+
+test('idle gloves stay outside the face at full negative arm input', async t => {
+  for (const scale of [1, 0.76]) await t.test('sleeve scale ' + scale, async t => {
+    const data = rig();
+    const arms = data.parts.filter(p => ['arm_L_idle', 'arm_R_idle'].includes(p.id));
+    assert.equal(arms.length, 2);
+    if (scale < 1) {
+      data.parts.find(p => p.id === 'arm_L_cheer').gripAnchor = [719.2, 480.3];
+      for (const { bounds, pivot } of arms) {
+        bounds.y = pivot[1] + (bounds.y - pivot[1]) * scale;
+        bounds.h *= scale;
+      }
+    }
+    const { draw, stage, part } = await geometry(t, data);
+    const face = part('face_base');
+    const { png } = loadPartSamples(face.meta);
+    const { x, y } = face.meta.bounds;
+    stage.show({ arm_L_idle: true, arm_R_idle: true });
+    for (const arm of arms) {
+      assert.equal(arm.poseTag, 'idle');
+      const glove = loadPartSamples(arm).pts.filter(p => p.isWhite && p.d > 55);
+      assert.ok(glove.length);
+      for (const bz of [-12, 12]) {
+        const body = { ParamBodyAngleZ: bz, ParamBodyY: 1 };
+        draw({ ...body, ParamArmL: 0, ParamArmR: 0 }, { raw: true });
+        const neutral = part(arm.id).deformedPositions.slice();
+        draw({ ...body, ParamArmL: -1, ParamArmR: -1 }, { raw: true });
+        assert.deepEqual(part(arm.id).deformedPositions, neutral);
+        assert.ok(part(arm.id).meta.visible);
+        const buried = glove.filter(({ u, v }) => {
+          const [rx, ry] = invertPointIntoFaceBase(face, ...sampleMeshUV(part(arm.id), u, v));
+          const i = Math.round(rx - x), j = Math.round(ry - y);
+          return i >= 0 && j >= 0 && i < png.width && j < png.height &&
+            png.data[(j * png.width + i) * 4 + 3] > 20;
+        });
+        assert.equal(buried.length, 0, arm.id + ' roll ' + bz);
+      }
+    }
+  });
+});
+
+test('face tilt and nod resume after a short gesture fades during speech', () => {
+  const standard = actor(), follow = actor();
+  follow.setNecklessFollow(true);
+  const cue = { seq: 2, cueId: 'voice', level: 0.6 };
+  for (const a of [standard, follow]) {
+    a.configure({ seq: 1, mode: 'face' }, 0);
+    a.audio({ ...cue, status: 'started', durationMs: 3000,
+      keyframes: [{ t: 0.25, params: { ParamBodyY: 0.5 } }] }, 0);
+  }
+  for (let timeMs = 0; timeMs <= 1000; timeMs += 10) {
+    const [base, pose] = [standard, follow].map(a => {
+      a.audio({ ...cue, status: 'playing', timeMs }, timeMs);
+      return a.sample(timeMs, 0.01, { ParamAngleZ: 15, ParamAngleY: -15 }).params;
+    });
+    if (timeMs <= 550) assert.deepEqual(pose, base);
+    else {
+      assert.ok(pose.ParamBodyAngleZ > base.ParamBodyAngleZ);
+      assert.ok(pose.ParamBodyY < base.ParamBodyY);
+    }
+  }
+});
+
+test('pose tags invalidate the rig hash while untagged rigs retain their legacy hash', () => {
+  const data = rig();
+  for (const p of data.parts) delete p.poseTag;
+  const hash = () => parseRigManifest(data, 'onigiri_mc').contentHash;
+  assert.equal(hash(), '9182b75d');
+  const arm = data.parts.find(p => p.id === 'arm_L_idle');
+  arm.poseTag = 'idle';
+  const idle = hash();
+  assert.notEqual(idle, '9182b75d');
+  arm.poseTag = 'wave';
+  assert.notEqual(hash(), idle);
 });

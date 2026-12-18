@@ -1,3 +1,5 @@
+import { Readable } from 'node:stream';
+import { createBridgeController, vtsIphoneBridgePlugin } from '../scripts/vtsIphoneBridgePlugin.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -297,4 +299,47 @@ test('microphone stops when AudioContext construction fails', async t => {
   await assert.rejects(analyzer.start(), /no audio/);
   assert.equal(stopped, 1);
   assert.equal(analyzer.stream, null);
+});
+
+function postDev(middleware, body = '', remoteAddress = '::1', origin, host = 'localhost:5173') {
+  const req = Object.assign(Readable.from([Buffer.from(body).subarray(0, 5), Buffer.from(body).subarray(5)]), {
+    method: 'POST', url: '/api/iphone/control', socket: { remoteAddress }, headers: { host, origin },
+  });
+  return new Promise(resolve => middleware(req, {
+    statusCode: 200, setHeader() {},
+    end(json) { resolve([this.statusCode, JSON.parse(json)]); },
+  }));
+}
+
+test('stageSecMocap dev middleware enforces local access and byte limits', async t => {
+  const plugin = vtsIphoneBridgePlugin();
+  assert.equal(plugin.apply, 'serve');
+  assert.ok(!('configurePreviewServer' in plugin));
+  const bridge = createBridgeController({ allowLan: false });
+  t.after(() => bridge.close());
+  const { middleware } = bridge;
+  const denied = [403, { ok: false, error: 'LOCAL_ONLY' }];
+  assert.deepEqual(await postDev(middleware, '', '192.168.1.4'), denied);
+  assert.deepEqual(await postDev(middleware, '', '::1', 'https://foreign.example'), denied);
+  assert.deepEqual(await postDev(middleware, '', '::1', undefined, 'foreign.example'), denied);
+  const limit = 64 * 1024;
+  assert.deepEqual(await postDev(middleware, '\u00e9'.repeat(limit / 2) + 'x'),
+    [413, { ok: false, error: 'PAYLOAD_TOO_LARGE' }]);
+  const body = '{"expressionId":"wave","unknown":1,"__proto__":{"bad":true},"partVisibility":{"hat":true,"__proto__":1}}';
+  const [status, result] = await postDev(middleware, body.padEnd(limit), '127.0.0.1', 'http://localhost:5173');
+  assert.equal(status, 200);
+  assert.equal(result.controlState.expressionId, 'wave');
+  assert.deepEqual(result.controlState.partVisibility, { hat: true });
+  for (const key of ['unknown', '__proto__', 'bad']) assert.ok(!Object.hasOwn(result.controlState, key));
+});
+
+test('entry splits all modes and keeps translations outside the parent-driven stage', () => {
+  const source = readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8');
+  assert.match(source, /<Suspense fallback=\{null\}>/);
+  for (const name of ['App', 'PetApp', 'StageApp']) {
+    assert.ok(source.includes(name + " = lazy(() => import('./" + name + "'))"));
+  }
+  assert.doesNotMatch(source, /from ['"]\.\/(?:App|PetApp|StageApp|i18n\/translations)['"]/);
+  assert.match(source, /parentDriven \? <StageApp \/> : <I18nProvider>/);
+  assert.ok(source.indexOf('pet-transparent-mode') < source.indexOf('createRoot('));
 });
