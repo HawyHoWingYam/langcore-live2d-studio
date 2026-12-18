@@ -616,3 +616,44 @@ test('Gemini Live helper builds valid WAV headers, dynamic character-agnostic to
   assert.equal(helpResult.code, 0);
   assert.ok(helpResult.out.includes('GEMINI_API_KEY'));
 });
+
+test('stage disconnect holds audio through retries, then reclaims or releases primary exactly once', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100 });
+  const core = createAgentDriverCore({ projectRoot: REPO_ROOT });
+  t.after(() => core.dispose());
+  const pet = new MockWs(), studio = new MockWs(), stage = new MockWs();
+  core.handleWsConnection(stage, 'stage_primary');
+  const petId = core.handleWsConnection(pet, 'pet');
+  core.handleWsConnection(studio, 'studio');
+  stage.emit('error', new Error('gone'));
+  stage.close();
+  assert.equal(core.getStatus().lastEvent.detail, 'stage-primary-disconnected');
+  assert.equal(core.getStatus().primaryClientId, null);
+  for (const target of ['primary', 'pet', 'studio', 'all']) {
+    const res = makeMockRes();
+    await core.handleHttpRequest(makeMockReq({
+      method: 'POST', url: '/api/agent/perform', body: { target, speech: { audioUrl: 'example.wav' } },
+    }), res);
+    if (target === 'primary') assert.equal(res.statusCode, 503);
+    else assert.equal(res.getJson().audioOwnerClientId, null);
+  }
+  for (const client of [studio, pet]) {
+    const actions = client.sent.filter(m => m.type === 'perform');
+    assert.equal(actions.length, 2);
+    assert.ok(actions.every(m => !m.allowAudio));
+  }
+  t.mock.timers.tick(6000);
+  const next = new MockWs();
+  const id = core.handleWsConnection(next, 'stage_primary');
+  assert.equal(next.sent.at(-1).primary, true);
+  t.mock.timers.tick(1001);
+  assert.equal(core.getStatus().primaryClientId, id);
+  next.close();
+  t.mock.timers.tick(6999);
+  assert.equal(core.getStatus().primaryClientId, null);
+  t.mock.timers.tick(1);
+  assert.equal(core.getStatus().primaryClientId, petId);
+  assert.equal(core.getStatus().lastEvent.detail, 'stage-primary-lost');
+  assert.equal(core.getStatus().lastEvent.clientId, id);
+  assert.deepEqual(pet.sent.at(-1), { type: 'role:primary', primary: true });
+});

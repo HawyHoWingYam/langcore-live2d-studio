@@ -343,18 +343,26 @@ function compileShader(gl: WebGL2RenderingContext, type: number, src: string): W
 
 function createProgram(gl: WebGL2RenderingContext): WebGLProgram {
   const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
-  const prog = gl.createProgram();
-  if (!prog) throw new Error('Failed to create program');
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
-  gl.linkProgram(prog);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    throw new Error(`Program link error: ${gl.getProgramInfoLog(prog)}`);
+  let fs: WebGLShader | null = null;
+  let prog: WebGLProgram | null = null;
+  try {
+    fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
+    prog = gl.createProgram();
+    if (!prog) throw new Error('Failed to create program');
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error(`Program link error: ${gl.getProgramInfoLog(prog)}`);
+    }
+    return prog;
+  } catch (err) {
+    if (prog) gl.deleteProgram(prog);
+    throw err;
+  } finally {
+    gl.deleteShader(vs);
+    if (fs) gl.deleteShader(fs);
   }
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  return prog;
 }
 
 function loadImage(url: string): Promise<HTMLImageElement> {
@@ -1172,15 +1180,6 @@ export class Live2DWebGLRenderer {
         const meta = sorted[i];
         const img = images[i];
 
-        const tex = gl.createTexture()!;
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-        gl.generateMipmap(gl.TEXTURE_2D);
-
         const baseCols = Math.max(2, meta.meshCols);
         const baseRows = Math.max(2, meta.meshRows);
         const classified = classifyPartRole(meta);
@@ -1266,90 +1265,125 @@ export class Live2DWebGLRenderer {
           }
         }
 
-        // CRITICAL: Unbind any active VAO (e.g. previous character's last-drawn part such as ahoge)
-        // before binding ELEMENT_ARRAY_BUFFER, otherwise WebGL2 writes the new indexBuffer/wireIndexBuffer
-        // directly into the still-bound VAO and corrupts it when switching characters back!
-        gl.bindVertexArray(null);
-        this.cachedVao = null;
+        let tex: WebGLTexture | null = null;
+        let vertexBuffer: WebGLBuffer | null = null;
+        let uvBuffer: WebGLBuffer | null = null;
+        let indexBuffer: WebGLBuffer | null = null;
+        let wireIndexBuffer: WebGLBuffer | null = null;
+        let vao: WebGLVertexArrayObject | null = null;
+        let wireVao: WebGLVertexArrayObject | null = null;
+        let loaded: LoadedPart;
+        try {
+          tex = gl.createTexture();
+          if (!tex) throw new Error('Failed to create tex');
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+          gl.generateMipmap(gl.TEXTURE_2D);
 
-        const vertexBuffer = gl.createBuffer()!;
-        gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, deformedPositions, gl.DYNAMIC_DRAW);
+          // CRITICAL: Unbind any active VAO (e.g. previous character's last-drawn part such as ahoge)
+          // before binding ELEMENT_ARRAY_BUFFER, otherwise WebGL2 writes the new indexBuffer/wireIndexBuffer
+          // directly into the still-bound VAO and corrupts it when switching characters back!
+          gl.bindVertexArray(null);
+          this.cachedVao = null;
 
-        const uvBuffer = gl.createBuffer()!;
-        gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, uvs, gl.STATIC_DRAW);
+          vertexBuffer = gl.createBuffer();
+          if (!vertexBuffer) throw new Error('Failed to create vertexBuffer');
+          gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+          gl.bufferData(gl.ARRAY_BUFFER, deformedPositions, gl.DYNAMIC_DRAW);
 
-        const indexBuffer = gl.createBuffer()!;
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+          uvBuffer = gl.createBuffer();
+          if (!uvBuffer) throw new Error('Failed to create uvBuffer');
+          gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
+          gl.bufferData(gl.ARRAY_BUFFER, uvs, gl.STATIC_DRAW);
 
-        const wireIndexBuffer = gl.createBuffer()!;
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIndexBuffer);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, wireIndices, gl.STATIC_DRAW);
+          indexBuffer = gl.createBuffer();
+          if (!indexBuffer) throw new Error('Failed to create indexBuffer');
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
 
-        // Pre-bind triangle VAO & wireframe VAO to eliminate per-draw attrib setup overhead
-        const vao = gl.createVertexArray()!;
-        gl.bindVertexArray(vao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-        gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
-        gl.enableVertexAttribArray(1);
-        gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+          wireIndexBuffer = gl.createBuffer();
+          if (!wireIndexBuffer) throw new Error('Failed to create wireIndexBuffer');
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIndexBuffer);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, wireIndices, gl.STATIC_DRAW);
 
-        const wireVao = gl.createVertexArray()!;
-        gl.bindVertexArray(wireVao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-        gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
-        gl.enableVertexAttribArray(1);
-        gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIndexBuffer);
-        gl.bindVertexArray(null);
+          // Pre-bind triangle VAO & wireframe VAO to eliminate per-draw attrib setup overhead
+          vao = gl.createVertexArray();
+          if (!vao) throw new Error('Failed to create vao');
+          gl.bindVertexArray(vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+          gl.enableVertexAttribArray(0);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
+          gl.enableVertexAttribArray(1);
+          gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
 
-        const rootX = meta.pivot[0];
-        const rootY = meta.pivot[1];
-        const loaded: LoadedPart = {
-          meta: { ...meta },
-          role: classified.role,
-          bustMode,
-          bustAnchorX: meta.bounds.x + meta.bounds.w * 0.5,
-          bustAnchorY: meta.bounds.y + meta.bounds.h * 0.75,
-          sideSign: classified.sideSign,
-          isExactId: classified.isExactId,
-          isBowHead: meta.id.startsWith('bow_head_'),
-          isNeckSubPart: meta.id.includes('neck'),
-          isIrisGlow: meta.id.includes('iris_glow'),
-          isTailGlow: meta.id.includes('whale_tail_glow'),
-          isSkirtPanel: meta.id.startsWith('skirt_panel_'),
-          isSkirtRibbon: meta.id.startsWith('skirt_ribbon_'),
-          hashPhase: classified.isExactId ? 0 : hashIdToPhase(meta.id),
-          rootX,
-          rootY,
-          texture: tex,
-          vertexBuffer,
-          uvBuffer,
-          indexBuffer,
-          wireIndexBuffer,
-          vao,
-          wireVao,
-          indexCount: indices.length,
-          wireIndexCount: wireIndices.length,
-          basePositions,
-          deformedPositions,
-          uvs,
-          liveOpacity: meta.opacity,
-          liveLedGlow: 0,
-          liveCheekBlush: 0,
-          liveSparkleBoost: 0,
-          needsDeform: true,
-          bufferDirty: true,
-          lastMetaOpacity: meta.opacity,
-        };
-        newParts.push(loaded);
+          wireVao = gl.createVertexArray();
+          if (!wireVao) throw new Error('Failed to create wireVao');
+          gl.bindVertexArray(wireVao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+          gl.enableVertexAttribArray(0);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
+          gl.enableVertexAttribArray(1);
+          gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIndexBuffer);
+          gl.bindVertexArray(null);
+
+          const rootX = meta.pivot[0];
+          const rootY = meta.pivot[1];
+          loaded = {
+            meta: { ...meta },
+            role: classified.role,
+            bustMode,
+            bustAnchorX: meta.bounds.x + meta.bounds.w * 0.5,
+            bustAnchorY: meta.bounds.y + meta.bounds.h * 0.75,
+            sideSign: classified.sideSign,
+            isExactId: classified.isExactId,
+            isBowHead: meta.id.startsWith('bow_head_'),
+            isNeckSubPart: meta.id.includes('neck'),
+            isIrisGlow: meta.id.includes('iris_glow'),
+            isTailGlow: meta.id.includes('whale_tail_glow'),
+            isSkirtPanel: meta.id.startsWith('skirt_panel_'),
+            isSkirtRibbon: meta.id.startsWith('skirt_ribbon_'),
+            hashPhase: classified.isExactId ? 0 : hashIdToPhase(meta.id),
+            rootX,
+            rootY,
+            texture: tex,
+            vertexBuffer,
+            uvBuffer,
+            indexBuffer,
+            wireIndexBuffer,
+            vao,
+            wireVao,
+            indexCount: indices.length,
+            wireIndexCount: wireIndices.length,
+            basePositions,
+            deformedPositions,
+            uvs,
+            liveOpacity: meta.opacity,
+            liveLedGlow: 0,
+            liveCheekBlush: 0,
+            liveSparkleBoost: 0,
+            needsDeform: true,
+            bufferDirty: true,
+            lastMetaOpacity: meta.opacity,
+          };
+          newParts.push(loaded);
+        } catch (partErr) {
+          if (wireVao) gl.deleteVertexArray(wireVao);
+          if (vao) gl.deleteVertexArray(vao);
+          if (wireIndexBuffer) gl.deleteBuffer(wireIndexBuffer);
+          if (indexBuffer) gl.deleteBuffer(indexBuffer);
+          if (uvBuffer) gl.deleteBuffer(uvBuffer);
+          if (vertexBuffer) gl.deleteBuffer(vertexBuffer);
+          if (tex) gl.deleteTexture(tex);
+          throw partErr;
+        }
         newPartMap.set(meta.id, loaded);
       }
     } catch (err) {

@@ -30,6 +30,14 @@ function faviconNoContentPlugin(): Plugin {
   };
 }
 
+export function isLanBindingAllowed(env = process.env): boolean {
+  return env.STUDIO_ALLOW_LAN === '1' || env.AGENT_DRIVER_ALLOW_LAN === '1';
+}
+
+export function resolveDevServerHost(env = process.env): true | '127.0.0.1' {
+  return isLanBindingAllowed(env) ? true : '127.0.0.1';
+}
+
 export default defineConfig({
   base: './',
   worker: { format: 'es' },
@@ -44,6 +52,6 @@ export default defineConfig({
   ],
   server: {
     port: 5173,
-    host: true,
+    host: resolveDevServerHost(),
   },
 });

@@ -9,6 +9,7 @@ import { WebSocketServer } from 'ws';
 import type { PetCommandAction } from '../src/types/petBridge.ts';
 import {
   createPetBridgeCore,
+  isAuthorizedLocalRequest,
   isLocalHostHeader,
   isPetWsUpgradePath,
   type PetProcessLauncher,
@@ -45,6 +46,7 @@ export function petBridgePlugin(): Plugin {
     name: 'langcore-desktop-pet-bridge',
     apply: 'serve',
     configureServer(server) {
+      const allowLan = process.env.STUDIO_ALLOW_LAN === '1' || process.env.AGENT_DRIVER_ALLOW_LAN === '1';
       let child: ChildProcess | null = null;
       let closingPromise: Promise<void> | null = null;
       let coreRef: ReturnType<typeof createPetBridgeCore> | null = null;
@@ -173,7 +175,7 @@ export function petBridgePlugin(): Plugin {
         },
       };
 
-      const core = createPetBridgeCore(launcher);
+      const core = createPetBridgeCore(launcher, { allowLan });
       coreRef = core;
 
       server.middlewares.use((req, res, next) => {
@@ -196,7 +198,7 @@ export function petBridgePlugin(): Plugin {
         if (!isPetWsUpgradePath(req.url)) {
           return;
         }
-        if (!isLocalHostHeader(req.headers.host)) {
+        if (!isAuthorizedLocalRequest(req, allowLan)) {
           socket.destroy();
           return;
         }

@@ -106,6 +106,10 @@ export class ProjectionInference {
     this.configure(config);
   }
 
+  resetCalibration() {
+    if (this.configured) this.worker?.postMessage({ type: 'reset-calibration', revision: this.revision });
+  }
+
   calibrate() {
     if (this.configured) this.worker?.postMessage({ type: 'calibrate', revision: this.revision });
   }
@@ -254,6 +258,11 @@ export class ParallelProjectionInference {
     this.handAt = -Infinity;
     this.handDrops = 0;
     this.lastTime = -1;
+  }
+
+  resetCalibration() {
+    this.headGuide.reset();
+    for (const slot of this.detectors) slot.resetCalibration();
   }
 
   calibrate() {

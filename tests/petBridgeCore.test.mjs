@@ -17,11 +17,12 @@ class MockWs extends EventEmitter {
   }
 }
 
-function createMockReq(method, url, body, host = 'localhost:5173') {
+function createMockReq(method, url, body, host = 'localhost:5173', remoteAddress = '127.0.0.1', origin) {
   const req = new EventEmitter();
   req.method = method;
   req.url = url;
-  req.headers = { host };
+  req.headers = { host, origin };
+  req.socket = { remoteAddress };
   process.nextTick(() => {
     if (body !== undefined) {
       req.emit('data', Buffer.from(JSON.stringify(body)));
@@ -307,3 +308,46 @@ test('ongoing state:sync without webcamEnabled preserves initial handoff webcamE
   assert.equal(petWs.sent[0].state.audioLipSyncEnabled, true);
 });
 
+
+test('Pet HTTP and upgrade authorization require local peer, Host and browser origin unless LAN is enabled', async () => {
+  const { createPetBridgeCore, isAuthorizedLocalRequest } = await import('../server/petBridgeCore.ts');
+  const launcher = { isRunning: () => false, isElectronAvailable: () => true };
+  const local = '127.0.0.1:5173';
+  for (const [host, peer, origin, expected, allowLan = false] of [
+    [local, '192.168.1.50', undefined, false],
+    ['evil.example', '127.0.0.1', undefined, false],
+    [local, '127.0.0.1', 'https://evil.example', false],
+    [local, '127.0.0.1', 'null', false],
+    [local, '127.0.0.1', 'http://localhost:5173', true],
+    [local, '::1', 'http://[::1]:5173', true],
+    [local, '::ffff:127.0.0.1', undefined, true],
+    ['192.168.1.10', '192.168.1.50', 'http://192.168.1.10', true, true],
+  ]) {
+    const req = createMockReq('GET', '/api/pet/status', undefined, host, peer, origin);
+    assert.equal(isAuthorizedLocalRequest(req, allowLan), expected);
+    const res = createMockRes();
+    await createPetBridgeCore(launcher, { allowLan }).handleHttpRequest(req, res, 'http://localhost');
+    assert.equal(res.statusCode, expected ? 200 : 403);
+    if (!expected) assert.equal(JSON.parse(res.body).error, 'LOCAL_ONLY');
+  }
+});
+
+test('Vite resolves loopback by default and accepts only explicit LAN flags', async () => {
+  const { loadConfigFromFile } = await import('vite');
+  const before = { ...process.env };
+  try {
+    for (const [studio, agent, host] of [[undefined, undefined, '127.0.0.1'], ['0', 'true', '127.0.0.1'], ['1', '0', true], ['0', '1', true]]) {
+      if (studio === undefined) delete process.env.STUDIO_ALLOW_LAN;
+      else process.env.STUDIO_ALLOW_LAN = studio;
+      if (agent === undefined) delete process.env.AGENT_DRIVER_ALLOW_LAN;
+      else process.env.AGENT_DRIVER_ALLOW_LAN = agent;
+      const loaded = await loadConfigFromFile({ command: 'serve', mode: 'development' }, 'config/vite.config.ts');
+      assert.equal(loaded.config.server.host, host);
+    }
+  } finally {
+    for (const key of ['STUDIO_ALLOW_LAN', 'AGENT_DRIVER_ALLOW_LAN']) {
+      if (before[key] === undefined) delete process.env[key];
+      else process.env[key] = before[key];
+    }
+  }
+});

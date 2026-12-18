@@ -23,6 +23,9 @@ self.onmessage = async ({ data }) => {
           respond({ type: 'error', reason: 'body-model-unavailable', revision });
         }
         break;
+      case 'reset-calibration':
+        if (config && data.revision === revision) tracker.invalidateCalibration(true);
+        break;
       case 'calibrate':
         if (config && data.revision === revision) tracker.calibrateNeutral();
         break;
