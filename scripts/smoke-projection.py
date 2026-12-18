@@ -55,8 +55,22 @@ if (navigator.mediaDevices) Object.defineProperty(navigator.mediaDevices, 'getUs
 HOST = """
 <script>
 window.events = [];
-window.addEventListener('message', e => { if (e.data?.type?.startsWith('AVATAR_')) events.push(e.data); });
-window.send = data => document.querySelector('#main').contentWindow.postMessage(data,'*');
+window.stageInstance = null;
+window.addEventListener('message', e => {
+  if (e.data?.type?.startsWith('AVATAR_')) events.push(e.data);
+  if (e.source === document.querySelector('#main')?.contentWindow &&
+      (e.data?.type === 'AVATAR_STAGE_MOUNT' || e.data?.type === 'AVATAR_STAGE_READY') &&
+      typeof e.data.stageInstance === 'string' && e.data.stageInstance) {
+    window.stageInstance = e.data.stageInstance;
+  }
+});
+window.send = data => {
+  if (data?.type !== 'AVATAR_STAGE_PING' && data?.type !== 'AVATAR_STAGE_RETRY' &&
+      window.stageInstance && data.stageInstance === undefined) {
+    data = { ...data, stageInstance: window.stageInstance };
+  }
+  document.querySelector('#main').contentWindow.postMessage(data,'*');
+};
 </script>
 <iframe id="main" width="480" height="640" allow="camera" src="URL"></iframe>
 """

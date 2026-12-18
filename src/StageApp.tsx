@@ -48,6 +48,7 @@ export default function StageApp() {
     let paused = false;
     let ready = false;
     let authorized = false;
+    let reconnecting = false;
     let lost = false;
     let generation = 0;
     let aborter: AbortController | null = null;
@@ -85,7 +86,15 @@ export default function StageApp() {
     }
 
     function admit() {
-      if (disposed || !ready || authorized) return;
+      if (disposed || !ready) return;
+      if (authorized) {
+        if (reconnecting) {
+          reconnecting = false;
+          send('AVATAR_STAGE_STATUS', { status: 'ready', seq: acting.configSeq, mode: acting.mode });
+        }
+        return;
+      }
+      reconnecting = false;
       authorized = true;
       announceReady();
       send('AVATAR_STAGE_STATUS', { status: 'ready', seq: acting.configSeq, mode: acting.mode });
@@ -121,9 +130,12 @@ export default function StageApp() {
       } }),
       onAdmit: admit,
       onRevoke: revoke,
-      onReconnecting: attempt => send('AVATAR_STAGE_STATUS', {
-        status: 'registration-reconnecting', seq: acting.configSeq, mode: acting.mode, detail: 'attempt-' + attempt,
-      }),
+      onReconnecting: attempt => {
+        reconnecting = true;
+        send('AVATAR_STAGE_STATUS', {
+          status: 'registration-reconnecting', seq: acting.configSeq, mode: acting.mode, detail: 'attempt-' + attempt,
+        });
+      },
     });
 
     function cancelFrame() {
@@ -138,6 +150,7 @@ export default function StageApp() {
       camera.setPreview(false);
       ready = false;
       authorized = false;
+      reconnecting = false;
       generation++;
       aborter?.abort();
       registration.disconnect();
@@ -194,6 +207,7 @@ export default function StageApp() {
       const id = ++generation;
       ready = false;
       authorized = false;
+      reconnecting = false;
       cancelFrame();
       aborter?.abort();
       const abort = new AbortController();
