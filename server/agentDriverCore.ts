@@ -21,6 +21,7 @@ import type {
 
 export interface AgentWsLike {
   readyState: number;
+  bufferedAmount?: number;
   send(data: string): void;
   on(event: 'message', cb: (data: Buffer | string) => void): void;
   on(event: 'close', cb: () => void): void;
@@ -271,9 +272,16 @@ function readJsonBody(
   });
 }
 
+const MAX_STALLED_BUFFERED_BYTES = 2 * 1024 * 1024;
+
 function safeSend(ws: AgentWsLike, msg: AgentDriverServerMessage): boolean {
   if (ws.readyState !== WS_OPEN) return false;
   try {
+    const buffered = ws.bufferedAmount ?? 0;
+    if (buffered > MAX_STALLED_BUFFERED_BYTES) {
+      ws.close?.();
+      return false;
+    }
     ws.send(JSON.stringify(msg));
     return true;
   } catch {

@@ -33,7 +33,7 @@ self.onmessage = async ({ data }) => {
         const frame = data.frame as VideoFrame;
         try {
           if (config && data.revision === revision) {
-            const result = tracker.step(config, { manualProjection: true, petEyeCompensation: true,
+            const result = tracker.step(config, { manualProjection: true, skipOverlayLandmarks: true, petEyeCompensation: true,
               frame, headRegion: data.headRegion });
             respond({ type: 'result', revision, at: data.at, measurements: result.measurements });
           } else respond({ type: 'result', revision: data.revision, at: data.at });

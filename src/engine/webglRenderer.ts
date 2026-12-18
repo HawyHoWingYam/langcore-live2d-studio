@@ -365,18 +365,36 @@ function createProgram(gl: WebGL2RenderingContext): WebGLProgram {
   }
 }
 
-function loadImage(url: string): Promise<HTMLImageElement> {
+function loadImage(url: string, signal?: AbortSignal): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
+    const cleanup = () => {
+      img.onload = img.onerror = null;
+      signal?.removeEventListener('abort', abort);
+    };
+    const abort = () => {
+      cleanup();
+      img.src = '';
+      reject(new DOMException('Load aborted', 'AbortError'));
+    };
+    if (signal?.aborted) return abort();
+    signal?.addEventListener('abort', abort);
+    const finish = () => {
+      cleanup();
+      resolve(img);
+    };
     img.onload = () => {
       if (typeof img.decode === 'function') {
-        img.decode().then(() => resolve(img), () => resolve(img));
+        img.decode().then(finish, finish);
       } else {
-        resolve(img);
+        finish();
       }
     };
-    img.onerror = (e) => reject(new Error(`Failed to load ${url}: ${String(e)}`));
+    img.onerror = (e) => {
+      cleanup();
+      reject(new Error(`Failed to load ${url}: ${String(e)}`));
+    };
     img.src = url;
   });
 }
@@ -838,6 +856,8 @@ export class Live2DWebGLRenderer {
   private rigCache: CachedRigEntry[] = [];
   private disposed = false;
   private contextLost = false;
+  private restoreFailed = false;
+  private onContextRestoreFailedCallback?: (err: unknown) => void;
   private hasVisibleAnimatedProp = false;
   private onContextRestoredCallback: (() => void) | null = null;
   private loadVersion = 0;
@@ -997,6 +1017,7 @@ export class Live2DWebGLRenderer {
   private readonly handleContextLost = (e: Event): void => {
     e.preventDefault();
     this.contextLost = true;
+    this.restoreFailed = false;
     this.loadVersion++;
     this.rigCache = [];
     this.parts = [];
@@ -1010,14 +1031,23 @@ export class Live2DWebGLRenderer {
   };
 
   private readonly handleContextRestored = (): void => {
-    if (this.disposed) return;
+    if (this.disposed || (!this.contextLost && !this.restoreFailed)) return;
+    try {
+      this.program = this.initProgramAndUniforms();
+    } catch (err) {
+      this.contextLost = true;
+      this.restoreFailed = true;
+      this.onContextRestoreFailedCallback?.(err);
+      return;
+    }
     this.contextLost = false;
-    this.initProgramAndUniforms();
+    this.restoreFailed = false;
     this.onContextRestoredCallback?.();
   };
 
-  constructor(canvas: HTMLCanvasElement, options?: { onContextRestored?: () => void }) {
+  constructor(canvas: HTMLCanvasElement, options?: { onContextRestored?: () => void; onContextRestoreFailed?: (err: unknown) => void }) {
     this.canvas = canvas;
+    this.onContextRestoreFailedCallback = options?.onContextRestoreFailed;
     this.onContextRestoredCallback = options?.onContextRestored ?? null;
     const gl = canvas.getContext('webgl2', {
       alpha: true,
@@ -1028,34 +1058,47 @@ export class Live2DWebGLRenderer {
     });
     if (!gl) throw new Error('WebGL2 is not supported in this browser.');
     this.gl = gl;
-    this.program = createProgram(gl);
-    this.bindUniformLocations();
-    this.resetGlStateCache();
+    this.program = this.initProgramAndUniforms();
 
     canvas.addEventListener('webglcontextlost', this.handleContextLost);
     canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
   }
 
-  private initProgramAndUniforms(): void {
-    this.program = createProgram(this.gl);
-    this.bindUniformLocations();
-    this.resetGlStateCache();
-  }
-
-  private bindUniformLocations(): void {
+  private initProgramAndUniforms(): WebGLProgram {
     const gl = this.gl;
-    this.uCanvasSize = gl.getUniformLocation(this.program, 'u_canvasSize');
-    this.uViewportSize = gl.getUniformLocation(this.program, 'u_viewportSize');
-    this.uZoom = gl.getUniformLocation(this.program, 'u_zoom');
-    this.uPan = gl.getUniformLocation(this.program, 'u_pan');
-    this.uOffsetPx = gl.getUniformLocation(this.program, 'u_offsetPx');
-    this.uTex = gl.getUniformLocation(this.program, 'u_tex');
-    this.uOpacity = gl.getUniformLocation(this.program, 'u_opacity');
-    this.uAlphaCutoff = gl.getUniformLocation(this.program, 'u_alphaCutoff');
-    this.uLedGlow = gl.getUniformLocation(this.program, 'u_ledGlow');
-    this.uCheekBlush = gl.getUniformLocation(this.program, 'u_cheekBlush');
-    this.uSparkleBoost = gl.getUniformLocation(this.program, 'u_sparkleBoost');
-    this.uMode = gl.getUniformLocation(this.program, 'u_mode');
+    const program = createProgram(gl);
+    try {
+      // Resolve every location before replacing any of the old bindings.
+      const uCanvasSize = gl.getUniformLocation(program, 'u_canvasSize');
+      const uViewportSize = gl.getUniformLocation(program, 'u_viewportSize');
+      const uZoom = gl.getUniformLocation(program, 'u_zoom');
+      const uPan = gl.getUniformLocation(program, 'u_pan');
+      const uOffsetPx = gl.getUniformLocation(program, 'u_offsetPx');
+      const uTex = gl.getUniformLocation(program, 'u_tex');
+      const uOpacity = gl.getUniformLocation(program, 'u_opacity');
+      const uAlphaCutoff = gl.getUniformLocation(program, 'u_alphaCutoff');
+      const uLedGlow = gl.getUniformLocation(program, 'u_ledGlow');
+      const uCheekBlush = gl.getUniformLocation(program, 'u_cheekBlush');
+      const uSparkleBoost = gl.getUniformLocation(program, 'u_sparkleBoost');
+      const uMode = gl.getUniformLocation(program, 'u_mode');
+      this.uCanvasSize = uCanvasSize;
+      this.uViewportSize = uViewportSize;
+      this.uZoom = uZoom;
+      this.uPan = uPan;
+      this.uOffsetPx = uOffsetPx;
+      this.uTex = uTex;
+      this.uOpacity = uOpacity;
+      this.uAlphaCutoff = uAlphaCutoff;
+      this.uLedGlow = uLedGlow;
+      this.uCheekBlush = uCheekBlush;
+      this.uSparkleBoost = uSparkleBoost;
+      this.uMode = uMode;
+      this.resetGlStateCache();
+      return program;
+    } catch (err) {
+      gl.deleteProgram(program);
+      throw err;
+    }
   }
 
   private resetGlStateCache(): void {
@@ -1139,11 +1182,21 @@ export class Live2DWebGLRenderer {
     this.resetGlStateCache();
   }
 
+  public isHealthy(): boolean {
+    return !this.disposed && !this.contextLost && !this.restoreFailed;
+  }
+
+  public cancelPendingLoad(): void {
+    this.loadVersion++;
+  }
+
   public async loadRig(
     manifest: RigManifest,
-    renderConfig: CharacterRenderConfig = DEFAULT_RENDER_CONFIG
+    renderConfig: CharacterRenderConfig = DEFAULT_RENDER_CONFIG,
+    signal?: AbortSignal,
   ): Promise<void> {
-    if (this.contextLost) return;
+    signal?.throwIfAborted();
+    if (!this.isHealthy()) return;
     const gl = this.gl;
     const version = ++this.loadVersion;
     const cacheKey = this.getRigCacheKey(manifest);
@@ -1159,7 +1212,8 @@ export class Live2DWebGLRenderer {
     }
 
     const sorted = [...manifest.parts].sort((a, b) => a.zIndex - b.zIndex);
-    const images = await Promise.all(sorted.map((p) => loadImage(p.src)));
+    const images = await Promise.all(sorted.map((p) => loadImage(p.src, signal)));
+    signal?.throwIfAborted();
     if (this.disposed || this.contextLost || version !== this.loadVersion) return;
 
     const recheckIdx = this.rigCache.findIndex((c) => c.key === cacheKey);
@@ -1175,6 +1229,12 @@ export class Live2DWebGLRenderer {
     const newPartMap = new Map<string, LoadedPart>();
 
     try {
+      if (typeof gl.getError === 'function') {
+        for (let i = 0; i < 16; i++) {
+          const e = gl.getError();
+          if (typeof e !== 'number' || e === 0) break;
+        }
+      }
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       for (let i = 0; i < sorted.length; i++) {
         const meta = sorted[i];
@@ -1385,6 +1445,10 @@ export class Live2DWebGLRenderer {
           throw partErr;
         }
         newPartMap.set(meta.id, loaded);
+      }
+      const glErr = typeof gl.getError === 'function' ? gl.getError() : 0;
+      if ((typeof glErr === 'number' && glErr !== 0) || gl.isContextLost?.() === true) {
+        throw new Error('WebGL upload error: ' + glErr);
       }
     } catch (err) {
       this.releaseParts(newParts);

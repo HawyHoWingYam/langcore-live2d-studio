@@ -9,6 +9,7 @@ export interface PreviewFramePayload {
 }
 
 interface PreviewOptions {
+  adaptiveAspect?: boolean;
   width?: number;
   height?: number;
   minIntervalMs?: number;
@@ -30,7 +31,7 @@ export class StageCameraPreview {
   private epoch = 0;
   private inFlightEpoch: number | null = null;
   private encodeTimer?: ReturnType<typeof setTimeout>;
-  private lastCapturedAt = -Infinity;
+  private nextCaptureAt = -Infinity;
   private expiresAt = 0;
   private timer?: ReturnType<typeof setTimeout>;
   private canvas?: OffscreenCanvas;
@@ -65,7 +66,7 @@ export class StageCameraPreview {
   private invalidateCapture() {
     this.epoch++;
     this.inFlightEpoch = null;
-    this.lastCapturedAt = -Infinity;
+    this.nextCaptureAt = -Infinity;
     this.clearEncodeTimer();
   }
 
@@ -95,27 +96,34 @@ export class StageCameraPreview {
   }
 
   async capture(video: CanvasImageSource & { videoWidth?: number; videoHeight?: number },
-    tracking: Record<string, unknown>, mirrored = true) {
+    tracking: Record<string, unknown> | (() => Record<string, unknown>), mirrored = true) {
     if (!this.isActive() || this.inFlightEpoch === this.epoch) return;
     const { width = 320, height = 180, minIntervalMs = 166, quality = 0.6, createCanvas } = this.options;
     const { videoWidth: w = 0, videoHeight: h = 0 } = video;
     const now = this.now();
-    if (now - this.lastCapturedAt < minIntervalMs || !(w > 0 && h > 0)) return;
+    if (now + 0.5 < this.nextCaptureAt || !(w > 0 && h > 0)) return;
     const { epoch, token } = this;
-    this.lastCapturedAt = now;
+    this.nextCaptureAt = this.nextCaptureAt === -Infinity || now >= this.nextCaptureAt + minIntervalMs
+      ? now + minIntervalMs : this.nextCaptureAt + minIntervalMs;
     this.inFlightEpoch = epoch;
     try {
-      this.canvas ??= createCanvas ? createCanvas(width, height) : new OffscreenCanvas(width, height);
+      const snapshot = typeof tracking === 'function' ? tracking() : tracking;
+      const portrait = this.options.adaptiveAspect && h > w;
+      const outW = portrait ? Math.min(width, height) : width;
+      const outH = portrait ? Math.max(width, height) : height;
+      this.canvas ??= createCanvas ? createCanvas(outW, outH) : new OffscreenCanvas(outW, outH);
       const canvas = this.canvas;
+      if (canvas.width !== outW) canvas.width = outW;
+      if (canvas.height !== outH) canvas.height = outH;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Preview canvas unavailable');
-      const scale = Math.min(width / w, height / h);
-      const dw = w * scale;
-      const dh = h * scale;
-      ctx.setTransform(mirrored ? -1 : 1, 0, 0, 1, mirrored ? width : 0, 0);
+      const scale = Math.min(outW / w, outH / h);
+      const dw = Math.round(w * scale);
+      const dh = Math.round(h * scale);
+      ctx.setTransform(mirrored ? -1 : 1, 0, 0, 1, mirrored ? outW : 0, 0);
       ctx.fillStyle = 'black';
-      ctx.fillRect(0, 0, width, height);
-      ctx.drawImage(video, (width - dw) / 2, (height - dh) / 2, dw, dh);
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.drawImage(video, Math.round((outW - dw) / 2), Math.round((outH - dh) / 2), dw, dh);
       const { encodeTimeoutMs = 1500, setTimeout: schedule = setTimeout } = this.options;
       const timeout = new Promise<never>((_, reject) => {
         this.encodeTimer = schedule(() => reject(new Error('Preview encode timeout')), encodeTimeoutMs);
@@ -133,7 +141,7 @@ export class StageCameraPreview {
         throw new Error('Invalid preview payload');
       }
       if (this.isActive() && this.epoch === epoch && this.token === token) {
-        this.options.onFrame({ token, width, height, mime: 'image/jpeg', bytes, at: this.now(), tracking });
+        this.options.onFrame({ token, width: outW, height: outH, mime: 'image/jpeg', bytes, at: this.now(), tracking: snapshot });
       }
     } catch {
       // Encoding/transfer failures must never interrupt tracking or reach telemetry.

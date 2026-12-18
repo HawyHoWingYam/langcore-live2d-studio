@@ -39,7 +39,7 @@ export interface GyroStepResult {
 
 export type GyroStartResult =
   | { ok: true }
-  | { ok: false; reason: 'insecure_context' | 'unsupported' | 'denied' };
+  | { ok: false; reason: 'insecure_context' | 'unsupported' | 'denied' | 'cancelled' };
 
 interface DeviceEventWithPermission {
   requestPermission?: () => Promise<'granted' | 'denied'>;
@@ -197,6 +197,7 @@ function getScreenOrientationAngle(): number {
  * - Desktop / sensorless watchdog timeout
  */
 export class DeviceGyroTracker {
+  private startGen = 0;
   private running = false;
   private orientationSeen = false;
   private hasReading = false;
@@ -233,6 +234,7 @@ export class DeviceGyroTracker {
     onFirstReading?: () => void;
     timeoutMs?: number;
   }): Promise<GyroStartResult> {
+    const gen = ++this.startGen;
     if (typeof window === 'undefined') {
       return { ok: false, reason: 'unsupported' };
     }
@@ -262,6 +264,7 @@ export class DeviceGyroTracker {
 
     if (permissionChecks.length > 0) {
       const results = await Promise.allSettled(permissionChecks);
+      if (gen !== this.startGen) return { ok: false, reason: 'cancelled' };
       const anyGranted = results.some(
         (r) => r.status === 'fulfilled' && r.value === 'granted'
       );
@@ -305,6 +308,7 @@ export class DeviceGyroTracker {
   }
 
   public stop(): void {
+    this.startGen++;
     if (this.watchdogTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(this.watchdogTimer);
       this.watchdogTimer = null;

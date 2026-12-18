@@ -96,6 +96,8 @@ export function hasAspectRatioChanged(prev: FrameSize | null, next: FrameSize): 
   return Math.abs(b - a) / Math.max(a, b) > 0.05;
 }
 
+const MAX_CONSECUTIVE_DETECTOR_ERRORS = 5;
+
 /**
  * Unified 100% offline local MediaPipe 4-in-1 Mocap Tracker:
  * - FaceLandmarker (ARKit 52, 30fps)
@@ -104,6 +106,7 @@ export function hasAspectRatioChanged(prev: FrameSize | null, next: FrameSize): 
  * - Automatic FPS watchdog with graceful degradation (pose_off -> hand_throttled -> face_only)
  */
 export class FullBodyMocapTracker {
+  private detectorErrors = { face: 0, hand: 0, pose: 0 };
   private detector?: ProjectionDetector;
   private readonly headGuide = new HeadGuide();
   private readonly faceWindow = new FaceWindow();
@@ -360,6 +363,7 @@ export class FullBodyMocapTracker {
   }
 
   public stop(): void {
+    this.detectorErrors = { face: 0, hand: 0, pose: 0 };
     this.lastFrameSize = null;
     this.recalibrateRequired = false;
     this.sessionSeq++;
@@ -444,6 +448,7 @@ export class FullBodyMocapTracker {
 
   /** Switching mapping on a live projection does not need another device open. */
   public resetProjectionMode(mode: 'full' | 'upper', requireBody: boolean, newSource = false): boolean {
+    this.detectorErrors = { face: 0, hand: 0, pose: 0 };
     // Calibration belongs to one physical stream. A different mapping of
     // that stream keeps its neutral values, never old uncalibrated limbs.
     if (newSource) {
@@ -491,7 +496,7 @@ export class FullBodyMocapTracker {
 
   public step(
     config: FaceTrackingConfig,
-    options?: { petEyeCompensation?: boolean; availableParts?: ReadonlySet<string>; manualProjection?: boolean;
+    options?: { petEyeCompensation?: boolean; availableParts?: ReadonlySet<string>; manualProjection?: boolean; skipOverlayLandmarks?: boolean;
       frame?: VideoFrame; headRegion?: HeadRegion }
   ): FullBodyStepResult {
     const input = options?.frame ?? this.video;
@@ -591,25 +596,33 @@ export class FullBodyMocapTracker {
     const focus = options?.manualProjection && config.poseMode === 'full' && config.enablePoseTracking;
     const region = focus ? (this.detector === 'face' ? options?.headRegion : this.headGuide.current(now)) : undefined;
     let focused = false;
+    const manual = Boolean(options?.manualProjection);
     let faceResult: ReturnType<FaceLandmarker['detectForVideo']> | null = null;
     try {
       if (hasSize && this.faceLandmarker) {
         const crop = region ? this.faceWindow.sample(input, region) : undefined;
         focused = !!crop;
         faceResult = this.faceLandmarker.detectForVideo(crop ?? input, detectTs);
+        this.detectorErrors.face = 0;
       }
     } catch {
+      if (++this.detectorErrors.face >= MAX_CONSECUTIVE_DETECTOR_ERRORS) {
+        if (manual) throw new Error('face-detector-failed');
+        const broken = this.faceLandmarker;
+        this.faceLandmarker = null;
+        try { broken?.close(); } catch { /* already unusable */ }
+      }
       faceResult = null;
     } finally {
       if (focused) this.faceWindow.clear();
     }
     const hasFace = Boolean(faceResult?.faceLandmarks && faceResult.faceLandmarks.length > 0);
     const facePoints = hasFace && faceResult ? faceResult.faceLandmarks[0] : [];
-    this.latestFaceLandmarks = focused && region ? facePoints.map(p => toSourcePoint(p, region)) : facePoints;
+    this.latestFaceLandmarks = options?.skipOverlayLandmarks ? [] :
+      focused && region ? facePoints.map(p => toSourcePoint(p, region)) : facePoints;
 
     const mirrorSign = config.mirror ? -1 : 1;
     const target: Partial<ParamValues> = {};
-    const manual = Boolean(options?.manualProjection);
     const measurements: NonNullable<FullBodyStepResult['measurements']> = {
       ...(rotated && { recalibrateRequired: true }),
       frameAt: now,
@@ -767,8 +780,15 @@ export class FullBodyMocapTracker {
       try {
         if (hasSize) {
           gRes = this.gestureRecognizer!.recognizeForVideo(input, detectTs);
+          this.detectorErrors.hand = 0;
         }
       } catch {
+        if (++this.detectorErrors.hand >= MAX_CONSECUTIVE_DETECTOR_ERRORS) {
+          if (manual) throw new Error('hand-detector-failed');
+          const broken = this.gestureRecognizer;
+          this.gestureRecognizer = null;
+          try { broken?.close(); } catch { /* already unusable */ }
+        }
         gRes = null;
       }
       if (!gRes) {
@@ -819,8 +839,15 @@ export class FullBodyMocapTracker {
       try {
         if (hasSize) {
           pRes = this.poseLandmarker!.detectForVideo(input, detectTs);
+          this.detectorErrors.pose = 0;
         }
       } catch {
+        if (++this.detectorErrors.pose >= MAX_CONSECUTIVE_DETECTOR_ERRORS) {
+          if (manual) throw new Error('pose-detector-failed');
+          const broken = this.poseLandmarker;
+          this.poseLandmarker = null;
+          try { broken?.close(); } catch { /* already unusable */ }
+        }
         pRes = null;
       }
       const plm = pRes?.landmarks?.[0];

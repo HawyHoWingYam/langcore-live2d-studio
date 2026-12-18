@@ -134,6 +134,7 @@ export default function StageApp() {
     }
 
     function revoke(status: string, detail?: string) {
+      renderer?.cancelPendingLoad();
       camera.setPreview(false);
       ready = false;
       authorized = false;
@@ -203,12 +204,16 @@ export default function StageApp() {
       }, 12000);
       try {
         if (!pack || pack.id !== characterId) throw new Error('unknown-character');
+        if (renderer && !renderer.isHealthy()) {
+          renderer.dispose();
+          renderer = null;
+        }
         if (!renderer) renderer = new Live2DWebGLRenderer(canvas);
         const response = await fetch(pack.rigUrl, { signal: abort.signal });
         if (!response.ok) throw new Error('rig-fetch');
         const data = parseRigManifest(await response.json(), pack.id);
         if (expired()) return;
-        await renderer.loadRig(data, pack.render);
+        await renderer.loadRig(data, pack.render, abort.signal);
         if (expired()) return;
         acting.setNecklessFollow(Boolean(data.necklessMascot));
         appearance.load(data);
@@ -231,6 +236,7 @@ export default function StageApp() {
       revoke('context-lost');
     };
     const onRestored = () => {
+      if (!lost || disposed) return;
       lost = false;
       // Let the renderer replace its WebGL program before re-uploading textures.
       queueMicrotask(() => void load());
@@ -239,13 +245,15 @@ export default function StageApp() {
       if (!origin || event.source !== window.parent || event.origin !== origin || disposed) return;
       const data = event.data;
       if (!data || typeof data !== 'object') return;
-      if (data.stageInstance && data.stageInstance !== stageInstance) return;
+      const probe = data.type === 'AVATAR_STAGE_PING' || data.type === 'AVATAR_STAGE_RETRY';
+      if (data.stageInstance !== stageInstance && !(probe && data.stageInstance === undefined)) return;
       switch (data.type) {
         case 'AVATAR_STAGE_PING': announceReady(); break;
         case 'AVATAR_STAGE_DEVICES': void cameraDevices(); break;
         case 'AVATAR_STAGE_PREVIEW':
           if (authorized && ready && role === 'stage_primary' && data.stageInstance === stageInstance) {
-            camera.setPreview(Boolean(data.enabled), typeof data.token === 'string' ? data.token : '');
+            if (!data.enabled) camera.setPreview(false, '');
+            else if (typeof data.token === 'string' && /^\S{8,128}$/.test(data.token)) camera.setPreview(true, data.token);
           }
           break;
         case 'AVATAR_STAGE_PRELOAD':
@@ -258,7 +266,7 @@ export default function StageApp() {
             });
           }
           break;
-        case 'AVATAR_STAGE_RETRY': if (!ready) void load(); break;
+        case 'AVATAR_STAGE_RETRY': if (!ready || !authorized) void load(); break;
         case 'AVATAR_RENDER_PAUSE':
           paused = Boolean(data.paused);
           if (paused) cancelFrame(); else schedule();
@@ -274,13 +282,16 @@ export default function StageApp() {
         case 'AVATAR_AUDIO_FRAME':
           if (ready && authorized && role === 'stage_primary') acting.audio(data, performance.now());
           break;
-        case 'AVATAR_STAGE_STOP':
-          if (data.stopCamera === true || data.panic === true || data.seq === undefined) camera.setPreview(false);
-          if (acting.stop(data.seq)) {
-            if (data.stopCamera === true) camera.stop();
-            send('AVATAR_STAGE_STATUS', { status: 'stopped', seq: data.seq, mode: acting.mode });
-          }
+        case 'AVATAR_STAGE_STOP': {
+          const immediate = data.panic === true || data.seq === undefined;
+          if (!acting.stop(immediate ? undefined : data.seq)) break;
+          const stopCamera = data.panic === true ||
+            (data.stopCamera === true && (data.seq === undefined || data.seq >= acting.configSeq));
+          if (immediate || stopCamera) camera.setPreview(false);
+          if (stopCamera) camera.stop();
+          send('AVATAR_STAGE_STATUS', { status: 'stopped', seq: data.seq, mode: acting.mode });
           break;
+        }
       }
     };
 

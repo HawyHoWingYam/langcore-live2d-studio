@@ -2,6 +2,7 @@ interface RegistrationOptions {
   createSocket(): WebSocket;
   setTimeout(callback: () => void, ms: number): number;
   clearTimeout(id: number): void;
+  handshakeTimeoutMs?: number;
   maxReconnectAttempts?: number;
   getHelloPayload(): unknown;
   isReady(): boolean;
@@ -15,10 +16,16 @@ export class StageRegistrationController {
   private options: RegistrationOptions;
   private socket: WebSocket | null = null;
   private timer: number | null = null;
+  private handshakeTimer: number | null = null;
   private connectAttempts = 0;
 
   constructor(options: RegistrationOptions) {
     this.options = options;
+  }
+
+  private clearHandshake() {
+    if (this.handshakeTimer !== null) this.options.clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = null;
   }
 
   connect() {
@@ -34,13 +41,16 @@ export class StageRegistrationController {
       let data;
       try { data = JSON.parse(e.data); } catch { return; }
       if (data?.type !== 'welcome' && data?.type !== 'role:primary') return;
+      this.clearHandshake();
       if (!data.primary) return opts.onRevoke('error', 'duplicate-primary');
       this.connectAttempts = 0;
       opts.onAdmit();
     };
-    ws.onclose = () => {
+    const dropped = (timeout: boolean) => {
       if (this.socket !== ws) return;
+      this.clearHandshake();
       this.socket = null;
+      if (timeout) ws.close();
       if (opts.isReady() && ++this.connectAttempts <= (opts.maxReconnectAttempts ?? 3)) {
         if (opts.isAuthorized()) opts.onReconnecting(this.connectAttempts);
         this.timer = opts.setTimeout(() => {
@@ -52,9 +62,12 @@ export class StageRegistrationController {
         opts.onRevoke('error', opts.isAuthorized() ? 'registration-lost' : 'registration-failed');
       }
     };
+    ws.onclose = () => dropped(false);
+    this.handshakeTimer = opts.setTimeout(() => dropped(true), opts.handshakeTimeoutMs ?? 8000);
   }
 
   disconnect() {
+    this.clearHandshake();
     if (this.timer !== null) this.options.clearTimeout(this.timer);
     this.timer = null;
     this.connectAttempts = 0;

@@ -464,12 +464,17 @@ export class AudioLipSyncAnalyzer {
       return;
     }
     this.stream = stream;
-    this.ctx = new AudioContext();
-    const src = this.ctx.createMediaStreamSource(this.stream);
-    this.analyser = this.ctx.createAnalyser();
-    this.analyser.fftSize = 256;
-    src.connect(this.analyser);
-    this.data = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
+    try {
+      this.ctx = new AudioContext();
+      const src = this.ctx.createMediaStreamSource(this.stream);
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 256;
+      src.connect(this.analyser);
+      this.data = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
   }
 
   public isRunning(): boolean {

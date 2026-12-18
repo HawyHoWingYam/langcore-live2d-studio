@@ -10,6 +10,7 @@ import type {
 
 export interface WsLike {
   readyState: number;
+  bufferedAmount?: number;
   send(data: string): void;
   on(event: 'message', cb: (data: Buffer | string) => void): void;
   on(event: 'close', cb: () => void): void;
@@ -82,9 +83,18 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
+const MAX_HIGH_FREQ_BUFFERED_BYTES = 256 * 1024;
+const MAX_STALLED_BUFFERED_BYTES = 2 * 1024 * 1024;
+
 function safeSend(ws: WsLike, msg: PetBridgeMessage): void {
   if (ws.readyState !== WS_OPEN) return;
   try {
+    const buffered = ws.bufferedAmount ?? 0;
+    if (buffered > MAX_STALLED_BUFFERED_BYTES) {
+      ws.close?.();
+      return;
+    }
+    if (buffered > MAX_HIGH_FREQ_BUFFERED_BYTES && (msg.type === 'frame:params' || msg.type === 'pet:telemetry')) return;
     ws.send(JSON.stringify(msg));
   } catch {
     // Ignore transient closed-socket write errors

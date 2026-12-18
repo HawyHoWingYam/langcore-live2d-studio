@@ -270,3 +270,44 @@ test('preview rejects invalid JPEG payloads and accepts the byte limit', async (
     assert.deepEqual(stops, valid ? [] : ['unavailable']);
   }
 });
+
+test('rolling 6 fps at rounded 30 fps, lazy telemetry and no catch-up after a stall', async () => {
+  const { preview, frames, advance } = sampler({ minIntervalMs: 1000 / 6, ttlMs: 30000 });
+  let count = 0, now = 0;
+  const snapshot = () => ({ count: ++count });
+  await preview.capture(video, snapshot);
+  preview.configure(true, 'desk');
+  await preview.capture({}, snapshot);
+  for (let i = 0; i < 300; i++) {
+    const next = Math.round(i * 1000 / 30);
+    advance(next - now);
+    now = next;
+    await preview.capture(video, snapshot);
+  }
+  assert.equal(frames.length, 60);
+  assert.equal(count, 60);
+  advance(2000);
+  const pending = preview.capture(video, snapshot);
+  advance(200);
+  await preview.capture(video, snapshot);
+  await pending;
+  assert.equal(count, 61);
+  await preview.capture(video, snapshot);
+  advance(33);
+  await preview.capture(video, snapshot);
+  assert.equal(count, 62);
+  assert.equal(frames.at(-1).tracking.count, 62);
+});
+
+test('portrait preview is opt-in and resizes back to landscape', async () => {
+  for (const adaptiveAspect of [undefined, true]) {
+    const { preview, frames, advance, canvas } = sampler({ adaptiveAspect });
+    preview.configure(true, 'desk');
+    await preview.capture({ videoWidth: 360, videoHeight: 640 }, tracking);
+    assert.deepEqual([canvas.width, canvas.height], adaptiveAspect ? [180, 320] : [320, 180]);
+    assert.deepEqual([frames[0].width, frames[0].height], [canvas.width, canvas.height]);
+    advance(200);
+    await preview.capture(video, tracking);
+    assert.deepEqual([canvas.width, canvas.height], [320, 180]);
+  }
+});
