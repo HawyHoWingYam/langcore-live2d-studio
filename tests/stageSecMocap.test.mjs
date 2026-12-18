@@ -122,3 +122,66 @@ for (const admitted of [false, true]) {
     assert.equal(s.fire, null);
   });
 }
+
+test('renderer releases shaders, failed programs and both complete and partial rig parts', async t => {
+  // Bundle in memory because Node's type stripping cannot load the renderer's const enums.
+  const { build } = await import('esbuild');
+  const { outputFiles } = await build({
+    entryPoints: ['src/engine/webglRenderer.ts'], bundle: true, write: false, format: 'esm',
+  });
+  const { Live2DWebGLRenderer } = await import('data:text/javascript;base64,' +
+    Buffer.from(outputFiles[0].contents).toString('base64'));
+  const allocated = [], deleted = [];
+  const gl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, getShaderParameter: () => true,
+    getProgramParameter: () => false, getProgramInfoLog: () => 'link',
+    getShaderInfoLog: () => 'compile',
+  };
+  for (const kind of ['Shader', 'Program', 'Buffer', 'VertexArray', 'Texture']) {
+    gl['create' + kind] = () => {
+      const handle = { kind, id: allocated.length };
+      allocated.push(handle);
+      return handle;
+    };
+    gl['delete' + kind] = handle => {
+      assert.equal(handle.kind, kind);
+      deleted.push(handle);
+    };
+  }
+  for (const method of ['shaderSource', 'compileShader', 'attachShader', 'linkProgram', 'pixelStorei',
+    'bindTexture', 'texParameteri', 'texImage2D', 'generateMipmap', 'bindVertexArray', 'bindBuffer',
+    'bufferData', 'enableVertexAttribArray', 'vertexAttribPointer']) gl[method] = () => {};
+  function checkReleased(count) {
+    assert.equal(allocated.length, count);
+    assert.deepEqual(deleted.sort((a, b) => a.id - b.id), allocated);
+    allocated.length = deleted.length = 0;
+  }
+  const construct = () => new Live2DWebGLRenderer({ getContext: () => gl });
+  assert.throws(construct, /Program link error/);
+  checkReleased(3);
+  gl.getShaderParameter = shader => shader.id === 0;
+  assert.throws(construct, /Shader compile error/);
+  checkReleased(2);
+
+  const renderer = Object.assign(Object.create(Live2DWebGLRenderer.prototype), {
+    gl, rigCache: [], loadVersion: 0,
+  });
+  const original = globalThis.Image;
+  t.after(() => {
+    if (original === undefined) delete globalThis.Image;
+    else globalThis.Image = original;
+  });
+  globalThis.Image = class { set src(value) { this.onload(); } };
+  const parts = ['one', 'two'].map(id => ({
+    id, src: id, meshCols: 2, meshRows: 2, pivot: [0, 0], bounds: { x: 0, y: 0, w: 4, h: 4 },
+  }));
+  gl.vertexAttribPointer = () => {
+    if (allocated.length === 14) throw new Error('wire setup failed');
+  };
+  await assert.rejects(renderer.loadRig({ parts }), /wire setup failed/);
+  checkReleased(14);
+  const createBuffer = gl.createBuffer;
+  gl.createBuffer = () => allocated.length === 3 ? null : createBuffer();
+  await assert.rejects(renderer.loadRig({ parts }), /Failed to create indexBuffer/);
+  checkReleased(3);
+});

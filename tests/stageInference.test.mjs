@@ -1407,3 +1407,30 @@ for (const path of ['main', 'worker', 'parallel']) {
     assert.equal(video.resize, undefined);
   });
 }
+
+test('tracker retries only an overconstrained exact camera with the same preferred device', async t => {
+  const { media, video } = harness(t);
+  const tracker = new FullBodyMocapTracker();
+  t.after(() => tracker.stop());
+  const start = () => tracker.start(video, undefined, 'full', { deviceId: 'obs-old', captureOnly: true });
+  const stream = fakeStream();
+  const calls = [];
+  media.getUserMedia = async constraints => {
+    calls.push(constraints);
+    if (calls.length === 1) throw new DOMException('device changed', 'OverconstrainedError');
+    return stream;
+  };
+  await start();
+  assert.deepEqual(calls, [{ exact: 'obs-old' }, { ideal: 'obs-old' }].map(deviceId => ({
+    video: { deviceId, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+    audio: false,
+  })));
+  assert.equal(video.srcObject, stream);
+  assert.equal(tracker.running, true);
+  for (const name of ['NotAllowedError', 'NotReadableError', 'NotFoundError', 'OverconstrainedError']) {
+    let attempts = 0;
+    media.getUserMedia = async () => { attempts++; throw new DOMException('failed', name); };
+    await assert.rejects(start(), { name });
+    assert.equal(attempts, name === 'OverconstrainedError' ? 2 : 1);
+  }
+});

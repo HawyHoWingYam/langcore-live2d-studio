@@ -170,15 +170,26 @@ export class FullBodyMocapTracker {
 
       const idealW = poseMode === 'full' ? 1280 : 640;
       const idealH = poseMode === 'full' ? 720 : 480;
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: idealW },
-          height: { ideal: idealH },
-          ...(options.deviceId ? { deviceId: { exact: options.deviceId } } : { facingMode: 'user' }),
-          frameRate: { ideal: 30 },
-        },
-        audio: false,
-      });
+      const { deviceId } = options;
+      const video = {
+        width: { ideal: idealW },
+        height: { ideal: idealH },
+        frameRate: { ideal: 30 },
+      };
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { ...video, ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: 'user' }) },
+          audio: false,
+        });
+      } catch (err) {
+        if (session !== this.sessionSeq) return;
+        if (!deviceId || (err as { name?: string } | null)?.name !== 'OverconstrainedError') throw err;
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { ...video, deviceId: { ideal: deviceId } },
+          audio: false,
+        });
+      }
       if (session !== this.sessionSeq) {
         stream.getTracks().forEach((track) => track.stop());
         return;

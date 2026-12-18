@@ -130,7 +130,7 @@ test('disable, stop, expiry and token rotation invalidate even a pending byte co
 
 test('invalid preview tokens revoke an active lease', async () => {
   const { preview, calls } = sampler();
-  for (const invalid of ['', 'x'.repeat(129), 123, null]) {
+  for (const invalid of ['', '   ', 'a b', 'x'.repeat(129), 123, null]) {
     preview.configure(true, 'x'.repeat(128));
     assert.equal(preview.isActive(), true);
     preview.configure(true, invalid);
@@ -201,4 +201,72 @@ test('StageCamera reuses its tracker video and cancels preview on stop, fault an
   camera.dispose();
   assert.equal(camera.preview.isActive(), false);
   assert.doesNotMatch(JSON.stringify(reports), /"bytes"|"token"/);
+});
+
+test('preview timeout covers both encoding and byte conversion and allows immediate recovery', async () => {
+  for (const phase of ['blob', 'bytes']) {
+    const { preview, canvas, advance, timers, frames, stops } = sampler({ encodeTimeoutMs: 50 });
+    const hung = new Promise(() => {});
+    canvas.convertToBlob = () => phase === 'blob' ? hung : { arrayBuffer: () => hung };
+    preview.configure(true, 'desk');
+    const capture = preview.capture(video, tracking);
+    await Promise.resolve();
+    advance(49);
+    assert.equal(timers.size, 2);
+    advance(1);
+    await capture;
+    assert.deepEqual(stops, ['unavailable']);
+    assert.equal(timers.size, 0);
+    canvas.convertToBlob = async () => blob;
+    preview.configure(true, 'new');
+    await preview.capture(video, tracking);
+    assert.deepEqual(frames.map(f => f.token), ['new']);
+    assert.equal(timers.size, 1);
+  }
+});
+
+test('stop and rotation release a hung capture without giving stale work the new permit', async () => {
+  for (const stop of [true, false]) {
+    const { preview, canvas, frames, timers, advance } = sampler();
+    const old = Promise.withResolvers(), current = Promise.withResolvers();
+    Object.assign(canvas, { width: 320, height: 180 });
+    canvas.convertToBlob = () => old.promise;
+    preview.configure(true, 'desk');
+    const first = preview.capture(video, tracking);
+    if (stop) {
+      preview.stop();
+      assert.equal(timers.size, 0);
+      assert.deepEqual([canvas.width, canvas.height], [0, 0]);
+    }
+    preview.configure(true, 'new');
+    assert.equal(timers.size, 1);
+    canvas.convertToBlob = () => current.promise;
+    const second = preview.capture(video, tracking);
+    old.resolve(blob);
+    await first;
+    assert.equal(timers.size, 2);
+    advance(200);
+    canvas.convertToBlob = async () => blob;
+    await preview.capture(video, tracking);
+    assert.deepEqual(frames, []);
+    current.resolve(blob);
+    await second;
+    assert.deepEqual(frames.map(f => f.token), ['new']);
+  }
+});
+
+test('preview rejects invalid JPEG payloads and accepts the byte limit', async () => {
+  for (const [type, data] of [
+    ['image/png', bytes], ['image/jpeg', new ArrayBuffer(0)],
+    ['image/jpeg', new ArrayBuffer(262145)], ['image/jpeg', new Uint8Array(4)],
+    ['image/jpeg', new ArrayBuffer(262144)],
+  ]) {
+    const { preview, canvas, frames, stops } = sampler();
+    canvas.convertToBlob = async () => ({ type, arrayBuffer: async () => data });
+    preview.configure(true, 'desk');
+    await preview.capture(video, tracking);
+    const valid = data.byteLength === 262144;
+    assert.equal(frames.length, valid ? 1 : 0);
+    assert.deepEqual(stops, valid ? [] : ['unavailable']);
+  }
 });
