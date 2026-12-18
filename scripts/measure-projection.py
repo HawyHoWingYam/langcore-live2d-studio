@@ -45,12 +45,23 @@ report({visibility:document.visibilityState, width:innerWidth,height:innerHeight
         backend:info?gl.getParameter(info.UNMASKED_RENDERER_WEBGL):"unknown"});
 gl?.getExtension('WEBGL_lose_context')?.loseContext();
 const embed=document.createElement('iframe');
-function send(data){embed.contentWindow.postMessage(data,origin)}
+let stageInstance = null;
+function send(data){
+  if(data?.type !== 'AVATAR_STAGE_PING' && data?.type !== 'AVATAR_STAGE_RETRY' &&
+     stageInstance && data.stageInstance === undefined){
+    data = { ...data, stageInstance };
+  }
+  embed.contentWindow.postMessage(data,origin);
+}
 let ready;
 const loaded=new Promise(resolve=>ready=resolve);
 addEventListener("message",e=>{
   if(e.origin!==origin || e.source!==embed.contentWindow)return;
   const v=e.data;
+  if((v.type==='AVATAR_STAGE_MOUNT' || v.type==='AVATAR_STAGE_READY') &&
+     typeof v.stageInstance==='string' && v.stageInstance){
+    stageInstance = v.stageInstance;
+  }
   if(v.type==='AVATAR_STAGE_READY')ready();
   if(v.type==='AVATAR_STAGE_NOT_READY')report({error:v.detail});
   if(v.type==='AVATAR_STAGE_STATUS'&&v.status==='render'){

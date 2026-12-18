@@ -3,6 +3,7 @@ import { createBridgeController, vtsIphoneBridgePlugin } from '../scripts/vtsIph
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { resolveLocalParentOrigin } from '../src/engine/stageOrigin.ts';
 import { shouldEnablePetBridges } from '../src/engine/petEmbedGuard.ts';
 import { StageRegistrationController } from '../src/engine/stageRegistration.ts';
@@ -50,7 +51,7 @@ test('Pet stage embeds skip both bridges and restored contexts reload the active
   assert.match(source, /\[activeRigUrl, characterId, contextRestoreTick\]/);
 });
 
-function registration() {
+function registration(callbacks = {}) {
   const state = { ready: true, authorized: false, delays: [], retries: [], errors: [] };
   const controller = new StageRegistrationController({
     createSocket: () => state.ws = {
@@ -75,10 +76,88 @@ function registration() {
       controller.disconnect();
     },
     onReconnecting(attempt) { state.retries.push(attempt); },
+    ...callbacks,
   });
   controller.connect();
   state.controller = controller;
   return state;
+}
+
+test('authorized registration reports ready once per recovery without repeating startup', () => {
+  const source = readFileSync('src/StageApp.tsx', 'utf8');
+  assert.match(source, /let reconnecting = false;/);
+  for (const name of ['revoke', 'load']) {
+    const body = source.split('function ' + name + '(')[1].split('\n    }')[0];
+    assert.match(body, /reconnecting = false;/);
+  }
+
+  // Exercise the effect's actual callbacks without mounting React or starting a renderer.
+  const admit = source.match(/function admit\(\) \{[\s\S]*?\n    \}/)[0];
+  const reconnect = source.match(/onReconnecting: (attempt => \{[\s\S]*?\n      \})/)[1];
+  const messages = [], startup = [];
+  const state = {
+    disposed: false, ready: true, authorized: false, reconnecting: false,
+    acting: { configSeq: 7, mode: 'upper' },
+    send(type, payload) { messages.push({ type, ...payload }); },
+    announceReady() { startup.push('ready'); },
+    cameraDevices() { startup.push('devices'); },
+    schedule() { startup.push('schedule'); },
+  };
+  const callbacks = runInNewContext(`({ onAdmit: ${admit}, onReconnecting: ${reconnect} })`, state);
+  const s = registration({ ...callbacks, isAuthorized: () => state.authorized });
+  const ready = { type: 'AVATAR_STAGE_STATUS', status: 'ready', seq: 7, mode: 'upper' };
+  s.ws.receive(true);
+  assert.deepEqual(messages.splice(0), [ready]);
+  for (const type of ['welcome', 'role:primary']) {
+    s.ws.close();
+    assert.ok(state.authorized && state.reconnecting);
+    s.fire();
+    s.ws.receive(true, type);
+    assert.equal(state.reconnecting, false);
+    s.ws.receive(true, 'role:primary');
+    assert.deepEqual(messages.splice(0), [
+      { ...ready, status: 'registration-reconnecting', detail: 'attempt-1' }, ready,
+    ]);
+  }
+  assert.deepEqual(startup, ['ready', 'devices', 'schedule']);
+});
+
+for (const script of ['smoke', 'measure']) {
+  test(script + ' projection binds non-probes to the main stage instance', () => {
+    const source = readFileSync('scripts/' + script + '-projection.py', 'utf8');
+    const host = source.match(/HOST = r?"""[\s\S]*?<script>([\s\S]*?)<\/script>/)[1];
+    let receive, sent;
+    const main = { contentWindow: { postMessage(data) { sent = { ...data }; } } };
+    const context = {
+      document: {
+        querySelector(selector) { assert.equal(selector, '#main'); return main; },
+        createElement(tag) { return tag === 'iframe' ? main : { getContext: () => null }; },
+      },
+      addEventListener(type, handler) { if (type === 'message') receive = handler; },
+      requestAnimationFrame() {}, setTimeout() {},
+      innerWidth: 800, innerHeight: 600, devicePixelRatio: 1,
+    };
+    context.window = context;
+    runInNewContext(host, context);
+    const config = { type: 'AVATAR_STAGE_CONFIG', seq: 2 };
+    context.send(config);
+    assert.deepEqual(sent, config);
+    for (const type of ['AVATAR_STAGE_MOUNT', 'AVATAR_STAGE_READY']) {
+      const deliver = (stageInstance, source = main.contentWindow) =>
+        receive({ origin: 'STUDIO', source, data: { type, stageInstance } });
+      deliver(type);
+      deliver('duplicate', {});
+      deliver('');
+      deliver(123);
+      context.send(config);
+      assert.deepEqual(sent, { ...config, stageInstance: type });
+    }
+    for (const data of [{ type: 'AVATAR_STAGE_PING' }, { type: 'AVATAR_STAGE_RETRY' },
+      { ...config, stageInstance: 'explicit' }]) {
+      context.send(data);
+      assert.deepEqual(sent, data);
+    }
+  });
 }
 
 test('registration ignores junk and stale sockets, recovers a drop, and revokes a duplicate', () => {
