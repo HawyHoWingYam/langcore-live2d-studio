@@ -55,14 +55,16 @@ function kanaVowel(c: string): Viseme | null {
   return null;
 }
 
-function approximate(segment: StageSegment): { weight: number; viseme: Viseme | null }[] {
-  const syllables = typeof segment.jyutping === 'string' ? segment.jyutping.trim().toLowerCase().split(/\s+/) : [];
+function approximate(segment: StageSegment, maxUnits = MAX_CUE_VISEMES * 2): { weight: number; viseme: Viseme | null }[] {
+  const syllables = typeof segment.jyutping === 'string' ? segment.jyutping.slice(0, 4096).trim().toLowerCase().split(/\s+/) : [];
   let i = 0;
   const units: { weight: number; viseme: Viseme | null }[] = [];
   for (const token of segment.text.match(/[a-z]+|\S/giu) ?? []) {
+    if (units.length >= maxUnits) break;
     if (/^[a-z]/i.test(token)) {
       const groups = token.match(/[aeiouy]+/gi) ?? [''];
       for (const group of groups) {
+        if (units.length >= maxUnits) break;
         const first = group[0]?.toUpperCase();
         units.push({ weight: 0.9, viseme: first === 'Y' ? 'I' : (first as Viseme) ?? null });
       }
@@ -84,8 +86,13 @@ function approximate(segment: StageSegment): { weight: number; viseme: Viseme | 
 export function buildStageMouthMarks(text: string, durationMs: number, supplied?: StageSegment[]): Mark[] {
   if (!(durationMs > 0 && Number.isFinite(durationMs))) return [];
   const segments = speechSegments(text, supplied);
+  let approxBudget = MAX_CUE_VISEMES * 2;
   const parts = segments.map((span) => {
-    const units = approximate(span);
+    if (!approxBudget || (Array.isArray(span.visemes) && span.visemes.length && Number.isFinite(span.endMs))) {
+      return { span, units: [], weight: 1 };
+    }
+    const units = approximate(span, approxBudget);
+    approxBudget -= units.length;
     return { span, units, weight: units.reduce((acc, unit) => acc + unit.weight, 0) || 1 };
   });
   const marks: Mark[] = [];
@@ -111,7 +118,7 @@ export function buildStageMouthMarks(text: string, durationMs: number, supplied?
           const clippedEnd = Math.min(end, m.endMs);
           if (clippedEnd > m.startMs) {
             marks.push({ startMs: m.startMs, endMs: clippedEnd, viseme: m.viseme, aligned: true });
-            if (marks.length >= MAX_CUE_VISEMES) return marks;
+            if (marks.length >= MAX_CUE_VISEMES) return indexMarks(marks);
           }
         }
       }
@@ -120,26 +127,69 @@ export function buildStageMouthMarks(text: string, durationMs: number, supplied?
       for (const unit of units) {
         const ms = unit.weight * scale;
         marks.push({ startMs: start, endMs: start + ms, viseme: unit.viseme });
-        if (marks.length >= MAX_CUE_VISEMES) return marks;
+        if (marks.length >= MAX_CUE_VISEMES) return indexMarks(marks);
         start += ms;
       }
     }
     start = end;
   }
+  return indexMarks(marks);
+}
+
+const markIndexes = new WeakMap<Mark[], { maxEnd: Float64Array }>();
+
+function indexMarks(marks: Mark[]) {
+  if (marks.length <= 32) return marks;
+  const maxEnd = new Float64Array(marks.length);
+  for (let i = 0; i < marks.length; i++) {
+    if (i && marks[i].startMs < marks[i - 1].startMs) return marks;
+    maxEnd[i] = i ? Math.max(maxEnd[i - 1], marks[i].endMs) : marks[i].endMs;
+  }
+  markIndexes.set(marks, { maxEnd });
   return marks;
+}
+
+function findMark(marks: Mark[], ms: number) {
+  const index = marks.length > 32 && markIndexes.get(marks);
+  if (!index) return marks.find((m) => m.startMs <= ms && ms < m.endMs);
+
+  let lo = 0, hi = marks.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (marks[mid].startMs <= ms) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  if (hi < 0) return undefined;
+
+  // The first prefix ending after ms contains the earliest overlapping mark.
+  lo = 0;
+  let right = hi + 1;
+  while (lo < right) {
+    const mid = (lo + right) >>> 1;
+    if (index.maxEnd[mid] > ms) right = mid;
+    else lo = mid + 1;
+  }
+  for (let i = lo; i <= hi; i++) {
+    const m = marks[i];
+    if (m.startMs <= ms && ms < m.endMs) return m;
+  }
+  return undefined;
 }
 
 export function stageMouth(marks: Mark[], ms: number, level: number) {
   const energy = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
   if (energy < 0.025) return { ...vowels.get('REST')! };
-  const mark = marks.find((m) => m.startMs <= ms && ms < m.endMs);
+  const mark = findMark(marks, ms);
   // Explicit aligned REST marks cleanly close/suppress the mouth instead of flapping on noise.
   if (mark?.aligned && mark.viseme === 'REST') return { ...vowels.get('REST')! };
   // Even approximate timing must follow the real output. An audible vowel at
   // a guessed pause still moves, and silence always closes the mouth.
   const shape = mark?.viseme && mark.viseme !== 'REST' ? vowels.get(mark.viseme) : undefined;
+  const rootE = Math.sqrt(energy);
+  const baseOpen = rootE * (shape ? 0.21 + 0.84 * (shape.ParamMouthOpenY ?? 0) : 0.87);
+  const audibleFloor = 0.075 * (1 - rootE);
   return {
-    ParamMouthOpenY: Math.min(1, Math.sqrt(energy) * (shape ? 0.21 + 0.84 * (shape.ParamMouthOpenY ?? 0) : 0.87)),
+    ParamMouthOpenY: Math.min(1, baseOpen + audibleFloor),
     ParamMouthForm: shape?.ParamMouthForm ?? 0.24 + energy * 0.2,
     ParamMouthFunnel: shape?.ParamMouthFunnel ?? energy * 0.14,
     ParamMouthPucker: shape?.ParamMouthPucker ?? 0,

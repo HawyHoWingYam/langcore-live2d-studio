@@ -392,8 +392,9 @@ export class StagePerformance {
       out.ParamBodyAngleY = (listen ? 1.5 : !naming && this.emotion === 'tense' ? 3 : 0) * cadence;
       out.ParamBodyY = energy * lively.bounce;
       // Keep name delivery and authored body motion in control of their beats.
+      const cueMotionActive = Boolean(cue && (cue.motion.id || cue.motion.sample) && ms <= cue.motion.duration + 300);
       if (camera && this.mode === 'face' && this.necklessFollow && held &&
-          !naming && !this.gesture && !cue?.motion.id && !cue?.motion.sample) {
+          !naming && !this.gesture && !cueMotionActive) {
         const tilt = clamp((held.ParamAngleZ ?? 0) * 0.28, -7, 7);
         out.ParamBodyAngleZ = clamp(out.ParamBodyAngleZ + tilt, -10, 10);
         const nod = clamp((held.ParamAngleY ?? 0) * 0.015, -0.35, 0.35);

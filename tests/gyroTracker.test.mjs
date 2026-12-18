@@ -158,3 +158,20 @@ test('DeviceGyroTracker handles insecure contexts, iOS permission flow, calibrat
     else globalThis.document = prevDocument;
   }
 });
+
+test('stop cancels pending iOS permission before listeners or watchdog start', async t => {
+  const { DeviceGyroTracker } = await import('../src/engine/gyroTracker.ts');
+  const previous = globalThis.window;
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  let grant, calls = 0;
+  globalThis.window = {
+    DeviceOrientationEvent: { requestPermission: () => new Promise(resolve => { grant = resolve; }) },
+    addEventListener() { calls++; }, removeEventListener() {}, setTimeout() { calls++; },
+  };
+  const tracker = new DeviceGyroTracker();
+  const pending = tracker.start();
+  tracker.stop();
+  grant('granted');
+  assert.deepEqual(await pending, { ok: false, reason: 'cancelled' });
+  assert.equal(calls, 0);
+});

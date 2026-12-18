@@ -1,3 +1,5 @@
+import { Readable } from 'node:stream';
+import { createBridgeController, vtsIphoneBridgePlugin } from '../scripts/vtsIphoneBridgePlugin.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -53,10 +55,15 @@ function registration() {
   const controller = new StageRegistrationController({
     createSocket: () => state.ws = {
       send(message) { state.hello = JSON.parse(message); },
-      close() { this.onclose(); },
+      close() { this.closed = true; this.onclose(); },
       receive(primary, type = 'welcome') { this.onmessage({ data: JSON.stringify({ primary, type }) }); },
     },
-    setTimeout(fn, delay) { state.delays.push(delay); state.fire = fn; return 1; },
+    setTimeout(fn, delay) {
+      if (delay === 8000) state.handshake = delay;
+      else state.delays.push(delay);
+      state.fire = fn;
+      return 1;
+    },
     clearTimeout() { state.fire = null; },
     getHelloPayload: () => ({ type: 'hello' }),
     isReady: () => state.ready,
@@ -184,4 +191,155 @@ test('renderer releases shaders, failed programs and both complete and partial r
   gl.createBuffer = () => allocated.length === 3 ? null : createBuffer();
   await assert.rejects(renderer.loadRig({ parts }), /Failed to create indexBuffer/);
   checkReleased(3);
+
+  gl.createBuffer = createBuffer;
+  gl.vertexAttribPointer = () => {};
+  const errors = [1280, 0, 1285];
+  gl.getError = () => errors.shift() ?? 0;
+  await assert.rejects(renderer.loadRig({ parts }), /WebGL upload error: 1285/);
+  assert.deepEqual(renderer.rigCache, []);
+  checkReleased(14);
+
+  const pending = renderer.loadRig({ parts });
+  renderer.cancelPendingLoad();
+  await pending;
+  assert.equal(allocated.length, 0);
+  const images = [];
+  globalThis.Image = class { constructor() { images.push(this); } };
+  const controller = new AbortController();
+  const aborted = renderer.loadRig({ parts }, undefined, controller.signal);
+  controller.abort();
+  await assert.rejects(aborted, { name: 'AbortError' });
+  assert.equal(images.length, 2);
+  for (const image of images) {
+    assert.equal(image.src, '');
+    assert.equal(image.onload, null);
+    assert.equal(image.onerror, null);
+  }
+
+  gl.getShaderParameter = gl.getProgramParameter = () => true;
+  gl.getUniformLocation = () => null;
+  const events = {};
+  const outcomes = [];
+  const live = new Live2DWebGLRenderer({
+    getContext: () => gl, addEventListener: (name, fn) => events[name] = fn,
+  }, {
+    onContextRestored: () => outcomes.push('ok'),
+    onContextRestoreFailed: err => outcomes.push(err.message),
+  });
+  const program = live.program;
+  events.webglcontextlost({ preventDefault() {} });
+  gl.getProgramParameter = () => false;
+  events.webglcontextrestored();
+  assert.equal(live.isHealthy(), false);
+  assert.equal(live.contextLost, true);
+  assert.equal(live.program, program);
+  assert.match(outcomes[0], /Program link error/);
+  gl.getProgramParameter = () => true;
+  events.webglcontextrestored();
+  const restored = live.program;
+  events.webglcontextrestored();
+  assert.equal(live.program, restored);
+  assert.equal(live.isHealthy(), true);
+  assert.deepEqual(outcomes.slice(1), ['ok']);
+});
+
+for (const admitted of [false, true]) {
+  test('stalled registration expires with bounded retries, admitted=' + admitted, () => {
+    const s = registration();
+    if (admitted) {
+      s.ws.receive(true);
+      assert.equal(s.fire, null);
+      s.ws.close();
+      s.fire();
+    }
+    for (let i = Number(admitted); i <= 3; i++) {
+      const stalled = s.ws;
+      if (i % 2) stalled.onopen();
+      assert.equal(s.handshake, 8000);
+      s.fire();
+      assert.ok(stalled.closed);
+      stalled.receive(true);
+      if (i < 3) s.fire();
+    }
+    assert.deepEqual(s.delays, [1000, 2000, 3000]);
+    assert.deepEqual(s.errors, [['error', admitted ? 'registration-lost' : 'registration-failed']]);
+  });
+}
+
+test('Stage scopes commands and protects newer camera sessions during retries and stops', () => {
+  const source = readFileSync('src/StageApp.tsx', 'utf8');
+  assert.match(source, /if \(!ready \|\| !authorized\) void load/);
+  assert.match(source, /const probe = data.type === 'AVATAR_STAGE_PING' \|\| data.type === 'AVATAR_STAGE_RETRY';\s+if \(data.stageInstance !== stageInstance && !\(probe && data.stageInstance === undefined\)\) return/);
+  assert.ok(source.includes("typeof data.token === 'string' && /^\\S{8,128}$/.test(data.token)"));
+  assert.match(source, /!renderer.isHealthy\(\)\) \{\s+renderer.dispose\(\);\s+renderer = null/);
+  assert.match(source, /loadRig\(data, pack.render, abort.signal\)/);
+  assert.match(source, /revoke\(status: string, detail\?: string\) \{\s+renderer\?\.cancelPendingLoad/);
+  const stop = source.split("case 'AVATAR_STAGE_STOP':")[1].split("send('AVATAR_STAGE_STATUS'")[0];
+  assert.match(stop, /if \(!acting\.stop\(immediate \? undefined : data\.seq\)\) break;\s+const stopCamera/);
+  assert.match(stop, /const stopCamera = data\.panic === true \|\|\s+\(data\.stopCamera === true && \(data\.seq === undefined \|\| data\.seq >= acting\.configSeq\)\)/);
+  assert.match(stop, /if \(immediate \|\| stopCamera\) camera\.setPreview\(false\);\s+if \(stopCamera\) camera\.stop\(\);/);
+});
+
+test('microphone stops when AudioContext construction fails', async t => {
+  const { build } = await import('esbuild');
+  const { outputFiles } = await build({ entryPoints: ['src/engine/faceTracker.ts'], bundle: true, write: false, format: 'esm' });
+  const { AudioLipSyncAnalyzer } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
+  let stopped = 0;
+  const stream = { getTracks: () => [{ stop() { stopped++; } }] };
+  for (const [key, value] of Object.entries({
+    navigator: { mediaDevices: { getUserMedia: async () => stream } },
+    AudioContext: class { constructor() { throw new Error('no audio'); } },
+  })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  const analyzer = new AudioLipSyncAnalyzer();
+  await assert.rejects(analyzer.start(), /no audio/);
+  assert.equal(stopped, 1);
+  assert.equal(analyzer.stream, null);
+});
+
+function postDev(middleware, body = '', remoteAddress = '::1', origin, host = 'localhost:5173') {
+  const req = Object.assign(Readable.from([Buffer.from(body).subarray(0, 5), Buffer.from(body).subarray(5)]), {
+    method: 'POST', url: '/api/iphone/control', socket: { remoteAddress }, headers: { host, origin },
+  });
+  return new Promise(resolve => middleware(req, {
+    statusCode: 200, setHeader() {},
+    end(json) { resolve([this.statusCode, JSON.parse(json)]); },
+  }));
+}
+
+test('stageSecMocap dev middleware enforces local access and byte limits', async t => {
+  const plugin = vtsIphoneBridgePlugin();
+  assert.equal(plugin.apply, 'serve');
+  assert.ok(!('configurePreviewServer' in plugin));
+  const bridge = createBridgeController({ allowLan: false });
+  t.after(() => bridge.close());
+  const { middleware } = bridge;
+  const denied = [403, { ok: false, error: 'LOCAL_ONLY' }];
+  assert.deepEqual(await postDev(middleware, '', '192.168.1.4'), denied);
+  assert.deepEqual(await postDev(middleware, '', '::1', 'https://foreign.example'), denied);
+  assert.deepEqual(await postDev(middleware, '', '::1', undefined, 'foreign.example'), denied);
+  const limit = 64 * 1024;
+  assert.deepEqual(await postDev(middleware, '\u00e9'.repeat(limit / 2) + 'x'),
+    [413, { ok: false, error: 'PAYLOAD_TOO_LARGE' }]);
+  const body = '{"expressionId":"wave","unknown":1,"__proto__":{"bad":true},"partVisibility":{"hat":true,"__proto__":1}}';
+  const [status, result] = await postDev(middleware, body.padEnd(limit), '127.0.0.1', 'http://localhost:5173');
+  assert.equal(status, 200);
+  assert.equal(result.controlState.expressionId, 'wave');
+  assert.deepEqual(result.controlState.partVisibility, { hat: true });
+  for (const key of ['unknown', '__proto__', 'bad']) assert.ok(!Object.hasOwn(result.controlState, key));
+});
+
+test('entry splits all modes and keeps translations outside the parent-driven stage', () => {
+  const source = readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8');
+  assert.match(source, /<Suspense fallback=\{null\}>/);
+  for (const name of ['App', 'PetApp', 'StageApp']) {
+    assert.ok(source.includes(name + " = lazy(() => import('./" + name + "'))"));
+  }
+  assert.doesNotMatch(source, /from ['"]\.\/(?:App|PetApp|StageApp|i18n\/translations)['"]/);
+  assert.match(source, /parentDriven \? <StageApp \/> : <I18nProvider>/);
+  assert.ok(source.indexOf('pet-transparent-mode') < source.indexOf('createRoot('));
 });

@@ -112,6 +112,11 @@ export class FaceWindow {
   }
 
   reset() {
+    const canvas = this.context?.canvas;
+    if (canvas && typeof canvas.width === 'number' && typeof canvas.height === 'number') {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     this.context = undefined;
   }
 }

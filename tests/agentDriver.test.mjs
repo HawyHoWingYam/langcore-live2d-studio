@@ -550,7 +550,7 @@ test('MCP stdio server lists standard tools and calls live agent driver HTTP bri
     assert.ok(toolNames.includes('avatar_interrupt'));
 
     const cap = await rpc(3, 'tools/call', { name: 'avatar_get_capabilities', arguments: {} });
-    assert.equal(cap.result.isError, false);
+    assert.equal(cap.result.isError, false, cap.result.content[0]?.text);
     const parsed = JSON.parse(cap.result.content[0].text);
     assert.equal(parsed.ok, true);
     assert.equal(parsed.connectedClients, 0);
@@ -656,4 +656,14 @@ test('stage disconnect holds audio through retries, then reclaims or releases pr
   assert.equal(core.getStatus().lastEvent.detail, 'stage-primary-lost');
   assert.equal(core.getStatus().lastEvent.clientId, id);
   assert.deepEqual(pet.sent.at(-1), { type: 'role:primary', primary: true });
+});
+
+test('agent driver disconnects sockets above the stalled buffer limit', async t => {
+  const core = createAgentDriverCore({ projectRoot: REPO_ROOT });
+  t.after(() => core.dispose());
+  const ws = new MockWs();
+  ws.bufferedAmount = 2 * 1024 * 1024 + 1;
+  core.handleWsConnection(ws, 'studio');
+  assert.ok(ws.closed);
+  assert.deepEqual(ws.sent, []);
 });

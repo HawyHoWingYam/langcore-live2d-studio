@@ -1,10 +1,11 @@
-import { StrictMode } from 'react';
+import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
-import App from './App';
-import PetApp from './PetApp';
-import StageApp from './StageApp';
-import { I18nProvider } from './i18n/translations';
+
+const App = lazy(() => import('./App'));
+const PetApp = lazy(() => import('./PetApp'));
+const StageApp = lazy(() => import('./StageApp'));
+const I18nProvider = lazy(async () => ({ default: (await import('./i18n/translations')).I18nProvider }));
 
 const isPetMode =
   typeof window !== 'undefined' &&
@@ -21,6 +22,8 @@ if (isPetMode && typeof document !== 'undefined') {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <I18nProvider>{parentDriven ? <StageApp /> : isPetMode ? <PetApp /> : <App />}</I18nProvider>
+    <Suspense fallback={null}>
+      {parentDriven ? <StageApp /> : <I18nProvider>{isPetMode ? <PetApp /> : <App />}</I18nProvider>}
+    </Suspense>
   </StrictMode>
 );

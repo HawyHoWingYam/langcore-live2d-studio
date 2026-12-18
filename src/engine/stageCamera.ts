@@ -564,9 +564,9 @@ export class StageCamera {
     if (this.data && this.tracker.isRunning()) {
       this.checkVideoAspect();
       if (this.preview.isActive()) {
-        void this.preview.capture(this.video, {
-          mode: this.mode, active: true, ...this.data.status(performance.now()),
-        }, this.cfg.mirror !== false);
+        void this.preview.capture(this.video, () => ({
+          mode: this.mode, active: true, ...this.data!.status(performance.now()),
+        }), this.cfg.mirror !== false);
       }
       try {
         if (this.inference) {

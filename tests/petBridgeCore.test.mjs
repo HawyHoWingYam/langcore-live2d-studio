@@ -351,3 +351,25 @@ test('Vite resolves loopback by default and accepts only explicit LAN flags', as
     }
   }
 });
+
+test('backpressure drops replaceable updates, preserves commands and closes stalled sockets', async () => {
+  const { createPetBridgeCore } = await import('../server/petBridgeCore.ts');
+  const bridge = createPetBridgeCore({ isRunning: () => true, isElectronAvailable: () => true });
+  const studio = new MockWs(), pet = new MockWs();
+  bridge.handleWsConnection(studio, 'studio');
+  bridge.handleWsConnection(pet, 'pet');
+  for (const [from, to, type] of [[studio, pet, 'frame:params'], [pet, studio, 'pet:telemetry']]) {
+    to.bufferedAmount = 256 * 1024;
+    from.emit('message', JSON.stringify({ type }));
+    assert.equal(to.sent.at(-1).type, type);
+    const count = to.sent.length;
+    to.bufferedAmount++;
+    from.emit('message', JSON.stringify({ type }));
+    assert.equal(to.sent.length, count);
+  }
+  studio.emit('message', JSON.stringify({ type: 'tracking:command' }));
+  assert.equal(pet.sent.at(-1).type, 'tracking:command');
+  pet.bufferedAmount = 2 * 1024 * 1024 + 1;
+  studio.emit('message', JSON.stringify({ type: 'frame:params' }));
+  assert.equal(pet.readyState, 3);
+});

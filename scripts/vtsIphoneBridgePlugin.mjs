@@ -1,3 +1,5 @@
+import { isAuthorizedLocalRequest } from '../server/agentDriverCore.ts';
+export { isAuthorizedLocalRequest };
 import dgram from 'node:dgram';
 import os from 'node:os';
 
@@ -25,21 +27,32 @@ function getLocalLanIps() {
   return ips.sort((a, b) => rank(a) - rank(b));
 }
 
+const MAX_BODY_BYTES = 64 * 1024;
+
 function readJsonBody(req) {
-  return new Promise((resolve) => {
-    let raw = '';
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let bytes = 0;
     req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 65536) raw = raw.slice(0, 65536);
+      if (bytes > MAX_BODY_BYTES) return;
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > MAX_BODY_BYTES) {
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+        return;
+      }
+      chunks.push(Buffer.from(chunk));
     });
     req.on('end', () => {
+      if (bytes > MAX_BODY_BYTES) return;
       try {
-        resolve(raw ? JSON.parse(raw) : {});
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw, (key, value) =>
+          ['__proto__', 'constructor', 'prototype'].includes(key) ? undefined : value) : {});
       } catch {
-        resolve({});
+        reject(new Error('INVALID_JSON'));
       }
     });
-    req.on('error', () => resolve({}));
+    req.on('error', reject);
   });
 }
 
@@ -95,7 +108,9 @@ function normalizeTrackingPayload(raw) {
   };
 }
 
-function createBridgeController() {
+export function createBridgeController({
+  allowLan = process.env.STUDIO_ALLOW_LAN === '1' || process.env.AGENT_DRIVER_ALLOW_LAN === '1',
+} = {}) {
   let udpSocket = null;
   let listenPort = 0;
   let keepaliveTimer = null;
@@ -266,15 +281,17 @@ function createBridgeController() {
 
   function updateControl(patch) {
     if (patch && typeof patch === 'object') {
-      const mergedPartVisibility =
-        patch.partVisibility && typeof patch.partVisibility === 'object'
-          ? { ...controlState.partVisibility, ...patch.partVisibility }
-          : controlState.partVisibility;
-      controlState = {
-        ...controlState,
-        ...patch,
-        partVisibility: mergedPartVisibility,
-      };
+      for (const key of Object.keys(controlState)) {
+        if (!Object.hasOwn(patch, key)) continue;
+        if (key === 'partVisibility') {
+          const parts = patch[key];
+          if (parts && typeof parts === 'object' && !Array.isArray(parts)) {
+            controlState.partVisibility = { ...controlState.partVisibility, ...parts };
+          }
+        } else {
+          controlState[key] = patch[key];
+        }
+      }
       broadcastEvent('control', controlState);
     }
     return controlState;
@@ -288,6 +305,15 @@ function createBridgeController() {
     }
 
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+
+    function fail(status, error) {
+      res.statusCode = status;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(JSON.stringify({ ok: false, error }));
+    }
+    if (!isAuthorizedLocalRequest(req, allowLan)) return fail(403, 'LOCAL_ONLY');
+    const bodyError = (err) => err.message === 'PAYLOAD_TOO_LARGE'
+      ? fail(413, 'PAYLOAD_TOO_LARGE') : fail(400, 'INVALID_JSON');
 
     if (urlPath === '/api/iphone/status' && req.method === 'GET') {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -306,7 +332,7 @@ function createBridgeController() {
           res.setHeader('Content-Type', 'application/json; charset=utf-8');
           res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
         }
-      });
+      }, bodyError);
       return;
     }
 
@@ -322,7 +348,7 @@ function createBridgeController() {
         const nextCtrl = updateControl(body);
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.end(JSON.stringify({ ok: true, controlState: nextCtrl }));
-      });
+      }, bodyError);
       return;
     }
 
@@ -392,14 +418,11 @@ function createBridgeController() {
 }
 
 export function vtsIphoneBridgePlugin() {
-  const bridge = createBridgeController();
   return {
     name: 'vts-iphone-udp-bridge',
+    apply: 'serve',
     configureServer(server) {
-      server.middlewares.use(bridge.middleware);
-      server.httpServer?.once('close', () => bridge.close());
-    },
-    configurePreviewServer(server) {
+      const bridge = createBridgeController();
       server.middlewares.use(bridge.middleware);
       server.httpServer?.once('close', () => bridge.close());
     },

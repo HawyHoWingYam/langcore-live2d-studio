@@ -1434,3 +1434,48 @@ test('tracker retries only an overconstrained exact camera with the same preferr
     assert.equal(attempts, name === 'OverconstrainedError' ? 2 : 1);
   }
 });
+
+for (const [kind, field, method] of [
+  ['face', 'faceLandmarker', 'detectForVideo'],
+  ['hand', 'gestureRecognizer', 'recognizeForVideo'],
+  ['pose', 'poseLandmarker', 'detectForVideo'],
+]) {
+  test(kind + ' faults only after five consecutive exceptions', () => {
+    const tracker = new FullBodyMocapTracker();
+    tracker.running = true;
+    tracker.detector = kind;
+    let fail = true, timestamp = 0;
+    tracker[field] = { [method]() {
+      if (fail) throw new Error('broken');
+      return { landmarks: [], faceLandmarks: [] };
+    } };
+    const step = () => tracker.step(config(true), {
+      manualProjection: true, frame: { timestamp: timestamp += 33000, displayWidth: 640, displayHeight: 480 },
+    });
+    for (let i = 0; i < 4; i++) step();
+    fail = false;
+    step();
+    fail = true;
+    for (let i = 0; i < 4; i++) step();
+    assert.throws(step, new RegExp(kind + '-detector-failed'));
+    tracker.stop();
+    assert.equal(tracker.detectorErrors[kind], 0);
+  });
+}
+
+test('worker can omit face overlays while retaining measurements and releasing the crop canvas', () => {
+  const tracker = new FullBodyMocapTracker();
+  tracker.running = true;
+  const points = [{ x: .5, y: .5, z: 0 }];
+  tracker.faceLandmarker = { detectForVideo: () => ({ faceLandmarks: [points] }) };
+  for (const skipOverlayLandmarks of [false, true]) {
+    const result = tracker.step(config(), { manualProjection: true, skipOverlayLandmarks,
+      frame: { timestamp: skipOverlayLandmarks ? 66000 : 33000, displayWidth: 640, displayHeight: 480 } });
+    assert.ok(result.measurements.face);
+    assert.deepEqual(tracker.getLandmarks(), skipOverlayLandmarks ? [] : points);
+  }
+  const canvas = { width: 128, height: 128 };
+  tracker.faceWindow.context = { canvas };
+  tracker.faceWindow.reset();
+  assert.deepEqual(canvas, { width: 0, height: 0 });
+});
